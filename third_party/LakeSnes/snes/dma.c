@@ -79,6 +79,7 @@ void dma_handleState(Dma* dma, StateHandler* sh) {
       &dma->channel[i].bAdr, &dma->channel[i].aBank, &dma->channel[i].indBank, &dma->channel[i].repCount,
       &dma->channel[i].unusedByte, &dma->channel[i].mode, NULL
     );
+    dma->channel[i].mode &= 7; // [recomp] indexes a table, whatever a damaged file holds
     sh_handleWords(sh, &dma->channel[i].aAdr, &dma->channel[i].size, &dma->channel[i].tableAdr, NULL);
   }
 }

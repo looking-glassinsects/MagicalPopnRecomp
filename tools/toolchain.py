@@ -35,9 +35,14 @@ class ToolchainMissing(Exception):
     pass
 
 
+class Cancelled(Exception):
+    """The build was cancelled."""
+
+
 class Clang:
     name = "clang (bundled)"
     obj = ".o"
+    cancel = staticmethod(lambda: False)         # asked while the compiler runs: true stops it
 
     def __init__(self, root):
         self.root = pathlib.Path(root)
@@ -48,9 +53,20 @@ class Clang:
         self.env["PATH"] = str(self.bin) + os.pathsep + self.env.get("PATH", "")
 
     def _run(self, args, cwd, log=None):
-        r = subprocess.run(args, cwd=cwd, env=self.env, capture_output=True, text=True, errors="replace",
-                           creationflags=NOWIN)
-        out = (r.stdout + r.stderr).strip()
+        if self.cancel():
+            raise Cancelled()
+        r = subprocess.Popen(args, cwd=cwd, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             text=True, errors="replace", creationflags=NOWIN)
+        while True:
+            try:
+                out = r.communicate(timeout=0.3)[0].strip()
+                break
+            except subprocess.TimeoutExpired:
+                if self.cancel():
+                    # (its children too: this clang.exe is a small starter for the real one)
+                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(r.pid)], capture_output=True, creationflags=NOWIN)
+                    r.communicate()
+                    raise Cancelled() from None
         if r.returncode:
             raise RuntimeError(f"{pathlib.Path(args[0]).name} failed:\n" + out[-4000:])
         return out
@@ -71,10 +87,14 @@ class Clang:
         objs = []
         sources = sorted(sources, key=lambda f: -pathlib.Path(f).stat().st_size)   # biggest first
         with cf.ThreadPoolExecutor(jobs) as ex:
-            for i, o in enumerate(ex.map(one, sources)):
-                objs.append(o)
-                if progress:
-                    progress(i + 1, len(sources))
+            try:
+                for i, o in enumerate(ex.map(one, sources)):
+                    objs.append(o)
+                    if progress:
+                        progress(i + 1, len(sources))
+            except BaseException:                       # an error, or the build was cancelled: skip the rest
+                ex.shutdown(wait=False, cancel_futures=True)
+                raise
         return objs
 
     def resource(self, rc_file, out_dir, log=None):
@@ -122,7 +142,7 @@ class MSVC:
         return out
 
     def link(self, objs, out_exe, gui=True, log=None, cwd=None):
-        msvc.run(["link", "/nologo", "/OPT:REF", "/SUBSYSTEM:WINDOWS" if gui else "/SUBSYSTEM:CONSOLE",
+        msvc.run(["link", "/nologo", "/OPT:REF", "/SUBSYSTEM:WINDOWS" if gui else "/SUBSYSTEM:CONSOLE", "/MANIFEST:NO",
                   *(["/ENTRY:mainCRTStartup"] if gui else []), f"/OUT:{out_exe}", *[str(o) for o in objs],
                   *[f"{l}.lib" for l in LIBS]], cwd=cwd or pathlib.Path(out_exe).parent, log=log)
 

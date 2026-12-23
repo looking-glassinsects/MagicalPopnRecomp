@@ -28,7 +28,7 @@ program, with a small menu for window size, fullscreen, smoothing, FPS, volume, 
 > The builder reads it on your PC and produces `MagicalPopn.exe`.
 
 > [!NOTE]
-> This is version **0.9.7**, so there is a slight chance of bugs. If you find one, please
+> This is version **1.0**. If you find a bug, please
 > [open an issue](https://github.com/looking-glassinsects/MagicalPopnRecomp/issues/new), ideally with a save state (F5) or a screenshot (F12).
 
 ## Native 16:9 widescreen
@@ -40,7 +40,8 @@ Levels are rendered wider rather than stretched, so the pixels keep their shape 
 > [!TIP]
 > 16:9 is now tested room by room: every area of the game was walked from end to end, and each
 > side column was compared pixel by pixel with what the original 4:3 picture shows at the same
-> spot. A few small glitches remain.
+> spot. Each room was also entered from different places, to check that nothing of the previous
+> room is left at the sides.
 
 ## Quick start
 
@@ -54,7 +55,7 @@ Levels are rendered wider rather than stretched, so the pixels keep their shape 
 > Japanese release or a translated/patched version.
 
 > [!NOTE]
-> Linux support is planned, once the game is in a comfortable state on Windows.
+> Linux support is planned.
 
 The game is built into the same folder as the builder (choose another under **Install to**), and you can
 move `MagicalPopn.exe` with its `states` folder and `settings.ini` anywhere.
@@ -74,10 +75,15 @@ Microsoft C++ Build Tools, run `Builder.bat` or:
 python tools/pipeline.py ROM [--out DIR]
 ```
 
-To package the builder yourself:
+The `toolchain` folder is the contents of an
+[llvm-mingw release](https://github.com/mstorsjo/llvm-mingw/releases) for `ucrt-x86_64` (tested with clang 23.1).
+With the Microsoft tools a build takes several times longer.
+
+To make the release download (`dist/MagicalPopn-Builder.zip`, with the `toolchain` folder in it):
 
 ```bash
-python -m PyInstaller builder/Builder.spec
+pip install pyinstaller
+python tools/package.py
 ```
 
 The whole game is compiled before it starts. There's nothing to configure:
@@ -88,8 +94,8 @@ The whole game is compiled before it starts. There's nothing to configure:
   patch, so all of these build straight away.
 - Static analysis adds everything reachable from those routines, including routines
   referenced through pointer tables in the code.
-- After compiling, the builder test-plays the finished game and recompiles once more if that
-  test found anything new.
+- After compiling, the builder test-plays the finished game and recompiles it if that test
+  found anything new.
 
 As a safety net, any code the build still missed runs through a built-in interpreter instead
 of stopping, and building again includes it.
@@ -158,7 +164,7 @@ saved automatically.
 | **Main** | resume, save/load state, save slot, continue on launch, **remove slowdown**, language (English / 日本語), check for updates, screenshot, reset (press twice), quit (press twice), and the three pages below |
 | **Video** | window size, display mode, **VSync**, **low latency**, **motion smoothing** (60 / 120 fps), **widescreen** (off / 16:9 / 16:10 / 21:9), pixel shape (square / TV 8:7 / stretch), integer scaling, smoothing, scanlines, **sprite limit**, FPS counter |
 | **Sound** | volume, mute, mute in background, pause in background |
-| **Controls** | the controller in use, controller setup, rebind every key, fast-forward speed, reset to defaults |
+| **Controls** | the controller in use, controller setup, keys for the twelve game buttons, fast-forward speed, reset to defaults |
 
 **Sprite limit** is off by default. The SNES can only draw so many sprites on one line (32 sprites
 or 34 eight-pixel slices), and anything past that is cut off. The game hits the limit in a few busy
@@ -209,7 +215,7 @@ in `states\`.
   one stays on screen for exactly the same number of refreshes (two each at 120 fps on a
   240 Hz screen). Each picture is drawn a few milliseconds before its refresh and presented
   just after it, so a slow moment in the graphics driver doesn't make it miss its refresh. It
-  uses VSync and adds about 1.5 frames (~28 ms) of delay. Set it to 60 under Video for the
+  uses VSync and adds about 1.5 frames (~25 ms) of delay. Set it to 60 under Video for the
   lowest latency.
 - **With motion smoothing at 60** (or on a 60 Hz screen), each game frame is shown as it is. On
   a 120 Hz or 240 Hz monitor each frame stays for exactly 2 or 4 refreshes, so motion stays
@@ -220,7 +226,7 @@ in `states\`.
   the next frame is due. Together this removes more than a frame of delay compared with
   ordinary emulation.
 - **Audio** runs on its own WASAPI thread. Gentle rate control (at most ±1% pitch,
-  inaudible) keeps about 20 ms of sound buffered, so it never crackles or drifts.
+  inaudible) keeps about 23 ms of sound queued, so it never crackles or drifts.
 
 </details>
 
@@ -260,7 +266,7 @@ The game's own text comes from the ROM you build from, so a translated ROM gives
 
 ```mermaid
 flowchart LR
-    A[Your ROM] --> B[Trace profiler<br>emulator + input bot]
+    A[Your ROM] --> B[Trace profiler<br>only if the map doesn't match]
     B --> C[65816 tracer<br>pointer harvesting]
     D[(Code map)] --> C
     C --> E[C emitter<br>about 2 million lines]
@@ -268,7 +274,8 @@ flowchart LR
     F --> G[MagicalPopn.exe]
 ```
 
-1. A trace profiler (emulator and input bot) plays your ROM and records code entry points with their register widths.
+1. The code map gives the entry points for the ROMs it covers. For any other version, a trace profiler (emulator and
+   input bot) plays your ROM and records code entry points with their register widths.
 2. A 65816 tracer with pointer harvesting finds every routine from those entries.
 3. A C emitter turns the routines into about 2 million lines of C.
 4. The bundled clang (or MSVC) compiles them into `MagicalPopn.exe`, with the ROM embedded as a resource.
@@ -296,8 +303,8 @@ flowchart LR
 </details>
 
 > [!NOTE]
-> Nothing is tied to one particular dump. Every address the game uses is found by analysing the
-> ROM you provide.
+> Nothing is tied to one particular dump. The game's code is found by analysing the ROM you
+> provide.
 
 ## Credits
 
@@ -307,8 +314,9 @@ flowchart LR
   for widescreen rendering and motion smoothing (changes marked `[widescreen]` and `[recomp]`).
 - Icon and README picture: the heroine's sprite from *Magical Pop'n* (`assets/`, rebuilt by `tools/make_icon.py`).
 - Menu font: [Mochiy Pop P One](https://fonts.google.com/specimen/Mochiy+Pop+P+One) by Fontworks, SIL Open Font License (`runtime/fonts/OFL.txt`); `tools/subset_font.py` cuts it down to the menu's characters.
-- Compiler in the release download: [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) by Martin Storsjö (LLVM, Apache 2.0 with LLVM exception; mingw-w64 runtime, see `toolchain/LICENSE.TXT`).
+- Compiler in the release download: [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) by Martin Storsjö (LLVM, Apache 2.0 with LLVM exception; see `toolchain/LICENSE.TXT`; mingw-w64 runtime, see `toolchain/x86_64-w64-mingw32/share/mingw32`).
 
 > [!CAUTION]
 > *Magical Pop'n* © 1995 Pack-In-Video / Polestar. This project is not affiliated with them and
-> includes none of their data apart from the heroine's sprite used as the icon and the crop of the cover art in the builder window.
+> includes none of their data apart from the heroine's sprite used as the icon, the crop of the cover art in the builder window
+> and the screenshots on this page.

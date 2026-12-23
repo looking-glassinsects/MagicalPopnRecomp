@@ -19,6 +19,8 @@ class RomError(Exception):
 def read_rom_file(path):
     """Return raw bytes of the ROM, unpacking a .zip if needed."""
     path = pathlib.Path(path)
+    if path.is_dir():
+        raise RomError("This is a folder. Choose the ROM file itself.")
     data = path.read_bytes()
     if data[:4] == b"PK\x03\x04":
         with zipfile.ZipFile(io.BytesIO(data)) as z:
@@ -110,4 +112,7 @@ def identify(data):
 
 def load(path):
     data = normalize(read_rom_file(path))
-    return data, identify(data)
+    info = identify(data)
+    if info["is_popn"] and info["size"] < 0x200000:
+        raise RomError(f"This ROM is incomplete: it has {info['size'] // 1024} KB, and the game is 2048 KB.")
+    return data, info

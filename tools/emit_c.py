@@ -496,11 +496,7 @@ def emit(rom_bytes, tracer_obj, gen_dir, rom_sha1, hints=None, log=print):
         "    switch (((unsigned long long)addr << 8) | (m << 4) | x) {",
         *cases,
         "    default: return 0;", "    }", "}", "",
-        "GenFn gen_lookup_any(uint32_t addr, int *m, int *x) {",
-        "    for (int mm = 0; mm < 2; mm++) for (int xx = 0; xx < 2; xx++) {",
-        "        GenFn f = gen_lookup(addr, mm, xx);",
-        "        if (f) { *m = mm; *x = xx; return f; }",
-        "    }", "    return 0;", "}", ""]))
+        ]))
     lines = sum(v.count(NL) for v in done.values())
     nfiles = (len(keys) + FUNCS_PER_FILE - 1) // FUNCS_PER_FILE
     log(f"emitted {len(done)} functions, {lines} lines of C in {nfiles} files")

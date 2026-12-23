@@ -18,5 +18,4 @@ const char *pad_last_name(void);       /* UTF-8 name of the controller used last
 int  pad_setup_begin(void);            /* 0 = no controller that can be set up is connected */
 int  pad_setup_poll(int vp);           /* 1 when a new input was pressed and is now assigned to vp */
 void pad_setup_end(int save);          /* save = 1 keeps the new layout (written to settings.ini) */
-const char *pad_setup_device(void);    /* name of the controller being set up ("" = not chosen yet) */
 void pad_reset_layout(void);           /* forget custom layouts: every controller back to its default */

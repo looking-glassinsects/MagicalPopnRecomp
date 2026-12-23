@@ -64,7 +64,7 @@ typedef struct {
 #define NXI 4                           /* g_dev[0..3]: XInput slots */
 #define MAXDEV 20
 static Dev g_dev[MAXDEV];
-static char g_ini[MAX_PATH + 32];
+static char g_ini[MAX_PATH * 3 + 32];
 static char g_last[96];
 static DWORD g_start;
 static DWORD g_xi_retry[NXI];
@@ -589,10 +589,6 @@ int pad_setup_poll(int vp) {
         }
     }
     return hit;
-}
-
-const char *pad_setup_device(void) {
-    return g_setup && g_sdev >= 0 && g_dev[g_sdev].used ? g_dev[g_sdev].name : "";
 }
 
 void pad_setup_end(int save) {

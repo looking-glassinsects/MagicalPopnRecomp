@@ -39,8 +39,11 @@ static int png_write_rgb(const char *path, const uint8_t *rgb, int w, int h) {
     static const uint8_t sig[8] = {0x89, 'P', 'N', 'G', 13, 10, 26, 10}; fwrite(sig, 1, 8, f);
     uint8_t ihdr[13]; png__be32(ihdr, (uint32_t)w); png__be32(ihdr + 4, (uint32_t)h); ihdr[8] = 8; ihdr[9] = 2; ihdr[10] = ihdr[11] = ihdr[12] = 0;
     png__chunk(f, "IHDR", ihdr, 13); png__chunk(f, "IDAT", z, (uint32_t)(o - z)); png__chunk(f, "IEND", NULL, 0);
-    fclose(f); free(raw); free(z);
-    return 0;
+    int bad = ferror(f) != 0;
+    if (fclose(f) != 0) bad = 1;
+    free(raw); free(z);
+    if (bad) remove(path);                          /* disk full: no half a picture left behind */
+    return bad ? -1 : 0;
 }
 
 /* LakeSnes 512x480 BGRX frame -> 256x224 RGB (visible area, every other pixel/line). */

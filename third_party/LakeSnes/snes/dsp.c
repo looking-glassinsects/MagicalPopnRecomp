@@ -179,6 +179,14 @@ void dsp_handleState(Dsp* dsp, StateHandler* sh) {
       &dsp->channel[i].sampleOut, NULL
     );
   }
+  if(!sh->saving) { // [recomp] these index tables: keep them in range whatever a damaged file holds
+    dsp->noiseRate &= 0x1f;
+    for(int i = 0; i < 8; i++) {
+      dsp->channel[i].bufferOffset = (dsp->channel[i].bufferOffset & ~3) % 12;
+      dsp->channel[i].adsrState &= 3;
+      for(int j = 0; j < 4; j++) dsp->channel[i].adsrRates[j] &= 0x1f;
+    }
+  }
   sh_handleByteArray(sh, dsp->ram, 0x80);
 }
 

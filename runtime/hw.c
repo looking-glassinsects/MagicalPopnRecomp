@@ -155,6 +155,7 @@ int hw_ws_state_load(const uint8_t *buf, int size) {
     return 1;
 }
 int hw_save_state(uint8_t *buf) { return snes_saveState(g, buf); }
+int hw_check_state(const uint8_t *buf, int size) { return size == hw_state_size() && snes_checkState(g, buf, size); }
 int hw_load_state(uint8_t *buf, int size) {
     if (!snes_loadState(g, buf, size)) return 0;
     g_samples_primed = 0;
@@ -179,14 +180,18 @@ void hw_end_frame(void) {
  * visible VRAM columns correspond to is found by matching, so the scheme doesn't depend on
  * camera variables or code addresses, and it switches itself off (black side areas) on
  * screens that don't use this layout: title, menus, cutscenes. */
-/* scrolled: the camera has moved since this scene's anchor was found. Cutscenes and menus
- * that happen to use the same map system never scroll, so they stay pillarboxed. */
-typedef struct { int delta; int locked; int first_h; int stride; int scrolled; int rdelta; int miss; int map; } WsAnchor;
-static WsAnchor g_anchor[2] = {{-1, 0, -1, 0, 0, 0, 0, -1}, {-1, 0, -1, 0, 0, 0, 0, -1}};
-static void ws_reset_anchors(void) { for (int i = 0; i < 2; i++) { g_anchor[i].delta = -1; g_anchor[i].locked = 0; g_anchor[i].first_h = -1; g_anchor[i].stride = 0; g_anchor[i].scrolled = 0; g_anchor[i].miss = 0; g_anchor[i].map = -1; } }
+typedef struct { int delta, rdelta, stride, miss, map; } WsAnchor;
+#define WS_NO_ANCHOR {-1, 0, 0, 0, -1}
+static WsAnchor g_anchor[2] = {WS_NO_ANCHOR, WS_NO_ANCHOR};
+static int g_ws_gen;     /* goes up at each reset and load: copies kept from earlier frames belong to another scene */
+static void ws_reset_anchors(void) {
+    static const WsAnchor none = WS_NO_ANCHOR;
+    g_anchor[0] = g_anchor[1] = none;
+    g_ws_gen++;
+    memset(g->ppu->wsLineH, 0, sizeof g->ppu->wsLineH);
+}
 
 static int g_dbg_best, g_dbg_best_d, g_dbg_best_rd, g_dbg_total, g_dbg_nseen, g_dbg_odd;
-static int g_match_ties;   /* last full ws_match search: anchors sharing the best score (1 = unique) */
 static int g_ties_agree;   /* ...and whether all of them give the same tiles beside the visible window */
 static int g_ws_failed; static char g_ws_fail_info[200];
 int hw_ws_failed(const char **info) { if (info) *info = g_ws_fail_info; return g_ws_failed; }
@@ -231,7 +236,7 @@ static int ws_match(Ppu *ppu, int layer, const uint8_t *base, int stride, int ro
     enum { NR = 14 };
     int total = 17 * NR, best = -1, best_d = -1, best_rd = 0, raw_best = -1, ties = 0;
     int tie_d[16], tie_rd[16];
-    g_match_ties = 0; g_ties_agree = 0;
+    g_ties_agree = 0;
     static uint16_t vcol[17][NR], vrow[NR][17];
     int lrow[NR];                                    /* unwrapped screen-row index of each sample */
     int mcj[NR], pg[NR];
@@ -251,7 +256,7 @@ static int ws_match(Ppu *ppu, int layer, const uint8_t *base, int stride, int ro
                 if (t != vcol[0][0]) odd++;
             }
         g_dbg_nseen = nseen; g_dbg_odd = odd; g_dbg_best = -1; g_dbg_total = total;
-        if (nseen < 4 || odd < 24) { a->locked = 0; return -1; }
+        if (nseen < 4 || odd < 24) return -1;
     }
     /* Steady scrolling: last frame's anchor nearly always still fits exactly. Score it first,
      * and when every sampled tile matches, keep it without searching the whole map (the search
@@ -265,7 +270,6 @@ static int ws_match(Ppu *ppu, int layer, const uint8_t *base, int stride, int ro
                 score += ws_row_score(base, stride, w, lrow[j] + a->rdelta, mcj[j] + a->delta, pg[j], mcj[j] != mc0, vrow[j]);
             if (score == total) {
                 g_dbg_best = score; g_dbg_best_d = a->delta; g_dbg_best_rd = a->rdelta;
-                a->locked = 1;
                 return a->delta;
             }
         }
@@ -287,7 +291,7 @@ static int ws_match(Ppu *ppu, int layer, const uint8_t *base, int stride, int ro
             if (score > best) { best = score; best_d = d; best_rd = rd; }
         }
     }
-    g_dbg_best = best; g_dbg_best_d = best_d; g_dbg_best_rd = best_rd; g_match_ties = ties;
+    g_dbg_best = best; g_dbg_best_d = best_d; g_dbg_best_rd = best_rd;
     /* do the equally good places agree on the 6 tile columns either side of the window? */
     if (ties >= 1 && ties <= 16) {
         g_ties_agree = 1;
@@ -301,8 +305,8 @@ static int ws_match(Ppu *ppu, int layer, const uint8_t *base, int stride, int ro
                     if (p0[0] != p1[0] || p0[1] != p1[1]) { g_ties_agree = 0; break; }
                 }
     }
-    if (best * 100 < total * 92) { a->locked = 0; return -1; }
-    a->delta = best_d; a->rdelta = best_rd; a->locked = 1;
+    if (best * 100 < total * 92) return -1;
+    a->delta = best_d; a->rdelta = best_rd;
     return best_d;
 }
 
@@ -330,8 +334,9 @@ static int ws_verify(Ppu *ppu, int layer, const uint8_t *base, int stride, int r
  * for two frames. */
 /* lvl (optional): the layer's level map (stride 64 = 32 columns, `rows` rows, anchor d/rd); a
  * tilemap word the game hasn't written since the last load (room set-up) is still the previous
- * room's, so the level map's tile for that spot is used instead */
-static const uint8_t *ws_vram_copy_lvl(Ppu *ppu, int l, const uint8_t *lvl, int rows, int d, int rd) {
+ * room's, so the level map's tile for that spot is used instead. Without a level map, fill_row takes
+ * the nearest entry of the same row that is this room's. */
+static const uint8_t *ws_vram_copy_lvl(Ppu *ppu, int l, const uint8_t *lvl, int rows, int d, int rd, bool fill_row) {
     static uint8_t vprev[2][0x800], vstable[2][0x800];
     static int vmap[2] = {-1, -1};
     uint16_t map = ppu->bgLayer[l].tilemapAdr;
@@ -353,6 +358,23 @@ static const uint8_t *ws_vram_copy_lvl(Ppu *ppu, int l, const uint8_t *lvl, int 
                     (ppu->wsVramEpoch[(map + i) & 0x7fff] >> 15) & 1, ppu->vram[(map + i) & 0x7fff], lw, w);
         cur[i * 2] = (uint8_t)w; cur[i * 2 + 1] = (uint8_t)(w >> 8);
     }
+    if (fill_row && !lvl)
+        for (int r = 0; r < 32; r++) {
+            bool ours[32]; int n = 0;
+            for (int c = 0; c < 32; c++)
+                n += ours[c] = (ppu->wsVramEpoch[(map + r * 32 + c) & 0x7fff] & 0x7fff) == ppu->wsEpoch;
+            if (!n) continue;
+            for (int c = 0; c < 32; c++) {
+                if (ours[c]) continue;
+                int k = 1; while (!ours[(c + k) & 31] && !ours[(c - k) & 31]) k++;
+                int from = ours[(c + k) & 31] ? (c + k) & 31 : (c - k) & 31;
+                uint16_t w = ppu->vram[(map + r * 32 + from) & 0x7fff];
+                cur[(r * 32 + c) * 2] = (uint8_t)w; cur[(r * 32 + c) * 2 + 1] = (uint8_t)(w >> 8);
+            }
+        }
+    static int gen[2]; static uint32_t last_frame[2];       /* another scene, as in popn_ws_hook */
+    if (gen[l] != g_ws_gen || hw_frame_count() - last_frame[l] > 1) vmap[l] = -1;
+    gen[l] = g_ws_gen; last_frame[l] = hw_frame_count();
     if (vmap[l] != map) { memcpy(vprev[l], cur, sizeof cur); memcpy(vstable[l], cur, sizeof cur); vmap[l] = map; }
     else for (int i = 0; i < 0x800; i += 2) {
         if (cur[i] == vprev[l][i] && cur[i + 1] == vprev[l][i + 1]) { vstable[l][i] = cur[i]; vstable[l][i + 1] = cur[i + 1]; }
@@ -370,8 +392,8 @@ static int ws_tilemap_complete(Ppu *ppu, int l) {
 }
 /* point a layer's extension at its hardware tilemap (keeps its clamp settings); for a narrow
  * room's BG1 the level map fills in what the game hasn't drawn since the room was set up */
-static void ws_src_vram_lvl(Ppu *ppu, int l, const uint8_t *lvl, int rows, int d, int rd) {
-    ppu->wsSrc[l].valid = true; ppu->wsSrc[l].base = ws_vram_copy_lvl(ppu, l, lvl, rows, d, rd); ppu->wsSrc[l].stride = 64;
+static void ws_src_vram_lvl(Ppu *ppu, int l, const uint8_t *lvl, int rows, int d, int rd, bool fill_row) {
+    ppu->wsSrc[l].valid = true; ppu->wsSrc[l].base = ws_vram_copy_lvl(ppu, l, lvl, rows, d, rd, fill_row); ppu->wsSrc[l].stride = 64;
     ppu->wsSrc[l].width = 32; ppu->wsSrc[l].rows = 32; ppu->wsSrc[l].delta = 0; ppu->wsSrc[l].rdelta = 0;
     ppu->wsSrc[l].vring = 1; ppu->wsSrc[l].refCol = -1;
 }
@@ -380,10 +402,19 @@ static void ws_src_vram(Ppu *ppu, int l) {
     if (l == 0 && ppu->wsSrc[0].valid && !ppu->wsSrc[0].vring && ppu->wsSrc[0].stride == 64) {
         lvl = ppu->wsSrc[0].base; rows = ppu->wsSrc[0].rows; d = ppu->wsSrc[0].delta; rd = ppu->wsSrc[0].rdelta;
     }
-    ws_src_vram_lvl(ppu, l, lvl, rows, d, rd);
+    ws_src_vram_lvl(ppu, l, lvl, rows, d, rd, false);
 }
-static void ws_back_from_vram(Ppu *ppu) {
-    ws_src_vram(ppu, 1);
+/* A back layer drawn from its tilemap: what the game hasn't drawn since the room was set up comes
+ * from the layer's own level map where that agrees with the screen, else from the same row. */
+static void ws_back_from_vram(Ppu *ppu, const uint8_t *ram) {
+    const uint8_t *lvl = ram + 0x10000 + 0xC100;
+    int best = 0, rd = 0;
+    if ((ram[0x9A] | (ram[0x9B] << 8)) == 64)
+        for (int r = -64; r < 0x3F00 / 64; r += 32) {
+            int q = ws_verify(ppu, 1, lvl, 64, 0x3F00 / 64, 0, r);
+            if (q > best) { best = q; rd = r; }
+        }
+    ws_src_vram_lvl(ppu, 1, best >= 900 ? lvl : NULL, 0x3F00 / 64, 0, rd, true);
     ppu->wsSrc[1].clamp = false;
 }
 
@@ -435,17 +466,17 @@ static void popn_ws_hook(Ppu *ppu, void *user) {
         }
         if (l == 1 && !parallax_ring && (ppu->bgLayer[1].hScroll & 0x3ff) != (ppu->bgLayer[0].hScroll & 0x3ff)) {
             if (!ppu->wsSrc[0].valid || !ppu->bgLayer[1].bigTiles || ppu->bgLayer[1].tilemapWider) continue;
-            ws_back_from_vram(ppu);
+            ws_back_from_vram(ppu, s->ram);
             continue;
         }
         int stride = s->ram[L[l].stride_var] | (s->ram[L[l].stride_var + 1] << 8);
         if (dbg && (s->frames % 60 == 0 || dbg == 2))
-            fprintf(stderr, "ws f%u BG%d main %d%d%d%d%d sub %d%d%d%d%d cam62 %04x bg3 h%d v%d map %04x m7c %02x big %d wider %d higher %d stride %d\n", s->frames, l + 1,
+            fprintf(stderr, "ws f%u BG%d main %d%d%d%d%d sub %d%d%d%d%d cam62 %04x bg3 h%d v%d map %04x big %d wider %d higher %d stride %d\n", s->frames, l + 1,
                     ppu->layer[0].mainScreenEnabled, ppu->layer[1].mainScreenEnabled, ppu->layer[2].mainScreenEnabled,
                     ppu->layer[3].mainScreenEnabled, ppu->layer[4].mainScreenEnabled, ppu->layer[0].subScreenEnabled,
                     ppu->layer[1].subScreenEnabled, ppu->layer[2].subScreenEnabled, ppu->layer[3].subScreenEnabled,
                     ppu->layer[4].subScreenEnabled, s->ram[0x62] | (s->ram[0x63] << 8), ppu->bgLayer[2].hScroll,
-                    ppu->bgLayer[2].vScroll, ppu->bgLayer[2].tilemapAdr, 0,
+                    ppu->bgLayer[2].vScroll, ppu->bgLayer[2].tilemapAdr,
                     ppu->bgLayer[l].bigTiles, ppu->bgLayer[l].tilemapWider, ppu->bgLayer[l].tilemapHigher, stride);
         if (ppu->mode != 1 || !ppu->bgLayer[l].bigTiles || ppu->bgLayer[l].tilemapWider) continue;
         if (stride <= 32 || stride > 1024 || (stride & 1)) continue;   /* <= 256 px: nothing beyond the screen */
@@ -470,7 +501,7 @@ static void popn_ws_hook(Ppu *ppu, void *user) {
              * BG1's (same layout when both scroll together) */
             const uint8_t *lvl2 = s->ram + 0x10000 + 0xC100;
             if (stride == 64 && (ppu->bgLayer[1].vScroll & 0x3ff) == (ppu->bgLayer[0].vScroll & 0x3ff))
-                ws_src_vram_lvl(ppu, 1, lvl2, 0x3F00 / 64, g_anchor[0].delta, g_anchor[0].rdelta);
+                ws_src_vram_lvl(ppu, 1, lvl2, 0x3F00 / 64, g_anchor[0].delta, g_anchor[0].rdelta, false);
             else
                 ws_src_vram(ppu, 1);
             ppu->wsSrc[1].clamp = true; ppu->wsSrc[1].lxMin = ppu->wsSrc[0].lxMin; ppu->wsSrc[1].lxMax = ppu->wsSrc[0].lxMax;
@@ -508,24 +539,24 @@ static void popn_ws_hook(Ppu *ppu, void *user) {
         }
         if (d < 0 && g_dbg_best == -1 && a->delta >= 0 && a->stride == stride &&
             ws_verify(ppu, l, base, stride, rows, a->delta, a->rdelta) >= 920) {
-            d = a->delta; a->locked = 1;                          /* featureless view: keep last anchor */
+            d = a->delta;                          /* featureless view: keep last anchor */
         }
         /* The game draws some things into the tilemap only (not the level map), so a scene can
          * briefly fall under the bar for finding an anchor from scratch. The anchor already
          * known just has to go on fitting; a real change of scene or scroll wrap won't. */
         if (d < 0 && g_dbg_best >= 0 && a->delta >= 0 && a->stride == stride &&
             ws_verify(ppu, l, base, stride, rows, a->delta, a->rdelta) >= 650) {
-            d = a->delta; a->locked = 1;
+            d = a->delta;
         }
         /* ...and when the anchor itself moves (the map position wraps) during such a moment,
          * a clear best fit in the same scene is taken rather than dropping to 4:3 */
         if (d < 0 && g_dbg_best * 100 >= g_dbg_total * 75 && a->delta >= 0 && a->stride == stride) {
-            d = g_dbg_best_d; a->delta = d; a->rdelta = g_dbg_best_rd; a->locked = 1;
+            d = g_dbg_best_d; a->delta = d; a->rdelta = g_dbg_best_rd;
         }
         /* a frame or two that can't be matched (screen shake, tiles being rewritten) mustn't
          * flash the sides: carry on with the last good position for a moment */
         if (d >= 0) a->miss = 0;
-        else if (a->delta >= 0 && a->stride == stride && a->miss < 10 && !ppu->forcedBlank) { a->miss++; d = a->delta; a->locked = 1; }
+        else if (a->delta >= 0 && a->stride == stride && a->miss < 10 && !ppu->forcedBlank) { a->miss++; d = a->delta; }
         if (d < 0 && l == 0 && g_dbg_best == -1 &&                /* playfield too featureless to anchor */
             (ppu->bgLayer[1].hScroll & 0x3ff) == (ppu->bgLayer[0].hScroll & 0x3ff) &&
             (ppu->bgLayer[1].vScroll & 0x3ff) == (ppu->bgLayer[0].vScroll & 0x3ff) &&
@@ -535,14 +566,14 @@ static void popn_ws_hook(Ppu *ppu, void *user) {
             WsAnchor tmp = g_anchor[1];
             int d2 = ws_match(ppu, 1, base2, stride, rows, &tmp);
             if (d2 >= 0 && ws_verify(ppu, 0, base, stride, rows, d2, tmp.rdelta) >= 920) {
-                d = d2; a->delta = d2; a->rdelta = tmp.rdelta; a->locked = 1;
+                d = d2; a->delta = d2; a->rdelta = tmp.rdelta;
             }
         }
         if (dbg && (s->frames % 60 == 0 || dbg == 2))
             fprintf(stderr, "ws f%u BG%d stride %d rows %d h %d v %d -> d %d (best %d/%d, distinct %d, odd %d) map %04x\n",
                     s->frames, l + 1, stride, rows, ppu->bgLayer[l].hScroll, ppu->bgLayer[l].vScroll, d,
                     g_dbg_best, g_dbg_total, g_dbg_nseen, g_dbg_odd, ppu->bgLayer[l].tilemapAdr);
-        if (d < 0 || stride != a->stride) { a->first_h = -1; a->scrolled = 0; a->stride = stride; }
+        a->stride = stride;
         /* a back layer whose visible part is one or two tiles repeated (a plain wall) can't be
          * anchored in the level map, and needn't be: its hardware tilemap repeats it already */
         if (d < 0 && l == 1 && g_dbg_best == -1 && g_dbg_nseen <= 2 && ppu->wsSrc[0].valid) {
@@ -550,18 +581,15 @@ static void popn_ws_hook(Ppu *ppu, void *user) {
              * those come from BG2's level map, placed like BG1's, when the layout allows) */
             if (stride == 64 && (ppu->bgLayer[1].vScroll & 0x3ff) == (ppu->bgLayer[0].vScroll & 0x3ff) &&
                 (ppu->bgLayer[1].hScroll & 0x3ff) == (ppu->bgLayer[0].hScroll & 0x3ff) && g_anchor[0].delta >= 0) {
-                ws_src_vram_lvl(ppu, 1, base, rows, g_anchor[0].delta, g_anchor[0].rdelta);
+                ws_src_vram_lvl(ppu, 1, base, rows, g_anchor[0].delta, g_anchor[0].rdelta, false);
                 ppu->wsSrc[1].clamp = ppu->wsSrc[0].clamp;
                 ppu->wsSrc[1].lxMin = ppu->wsSrc[0].lxMin; ppu->wsSrc[1].lxMax = ppu->wsSrc[0].lxMax;
             } else
-                ws_back_from_vram(ppu);
+                ws_back_from_vram(ppu, s->ram);
             continue;
         }
         if (d < 0) continue;
         int h = ppu->bgLayer[l].hScroll & 0x3ff;
-        if (a->first_h < 0) a->first_h = h;
-        else if (h != a->first_h) a->scrolled = 1;
-        /* (no "must have scrolled" requirement: areas are wide from their very first frame) */
         /* The game sometimes uses off-screen parts of the map as scratch for a single frame
          * (never visible in 4:3). Draw the extension from a stable copy: a tile is taken over
          * only once it has had the same value on two consecutive frames. */
@@ -569,7 +597,11 @@ static void popn_ws_hook(Ppu *ppu, void *user) {
             static uint8_t prev[2][0x3F00], stable[2][0x3F00];
             static int last_stride[2] = {-1, -1};
             int bytes = stride * rows; if (bytes > 0x3F00) bytes = 0x3F00;
-            if (last_stride[l] != stride) {
+            static int gen[2]; static uint32_t last_frame[2];
+            /* another scene: after a reset or load, or when this layer wasn't drawn this way last frame */
+            const int fresh = gen[l] != g_ws_gen || s->frames - last_frame[l] > 1;
+            gen[l] = g_ws_gen; last_frame[l] = s->frames;
+            if (last_stride[l] != stride || fresh) {
                 memcpy(prev[l], base, bytes); memcpy(stable[l], base, bytes); last_stride[l] = stride;
             } else {
                 for (int i = 0; i < bytes; i += 2) {
@@ -589,9 +621,11 @@ static void popn_ws_hook(Ppu *ppu, void *user) {
             {
                 enum { OV_FRAMES = 4 };
                 static uint8_t ov_on[2][0x1F80]; static uint16_t ov_tile[2][0x1F80], ov_base[2][0x1F80];
-                static int ov_stride[2];
+                static int ov_stride[2], ov_epoch[2];
                 int ww = stride / 2, cells = bytes / 2;
-                if (ov_stride[l] != stride) { memset(ov_on[l], 0, sizeof ov_on[l]); ov_stride[l] = stride; }
+                if (ov_stride[l] != stride || ov_epoch[l] != ppu->wsEpoch || fresh) {
+                    memset(ov_on[l], 0, sizeof ov_on[l]); ov_stride[l] = stride; ov_epoch[l] = ppu->wsEpoch;
+                }
                 int hs = ppu->bgLayer[l].hScroll & 0x3ff, vs = ppu->bgLayer[l].vScroll & 0x3ff;
                 uint16_t mp = ppu->bgLayer[l].tilemapAdr;
                 int mcj[14], pgj[14];
@@ -602,7 +636,9 @@ static void popn_ws_hook(Ppu *ppu, void *user) {
                     if (mcj[j] != (hs >> 4)) continue;   /* a band scrolled elsewhere: its tiles aren't at these columns */
                     for (int k = 2; k < 15; k++) {
                         int mc = (hs >> 4) + k, idx = r * ww + (mc + d) % ww;
-                        uint16_t vt = ppu->vram[(mp + (lr & 31) * 32 + (mc & 31)) & 0x7fff];
+                        int at = (mp + (lr & 31) * 32 + (mc & 31)) & 0x7fff;
+                        if ((ppu->wsVramEpoch[at] & 0x7fff) != ppu->wsEpoch) continue;   /* still the previous room's */
+                        uint16_t vt = ppu->vram[at];
                         uint16_t bt = (uint16_t)(base[idx * 2] | (base[idx * 2 + 1] << 8));
                         if (vt == bt) ov_on[l][idx] = 0;
                         else if (ov_on[l][idx] && ov_tile[l][idx] == vt && ov_base[l][idx] == bt) { if (ov_on[l][idx] < 255) ov_on[l][idx]++; }
@@ -620,15 +656,16 @@ static void popn_ws_hook(Ppu *ppu, void *user) {
              * the area (a patch of a different wall), while the screen already shows the right
              * tiles. Such a row is recognised by its on-screen part not matching the screen; its
              * on-screen columns are then taken from the screen, and the rest of it from the
-             * screen's own repeating pattern, when the wall has one. Rows that match are left
-             * alone: their off-screen tiles are the real ones. */
+             * screen's own repeating pattern, when the wall has one, or else from the tilemap where
+             * the game has drawn it since the room was set up. Rows that match are left alone:
+             * their off-screen tiles are the real ones. */
             if (l == 1 && stride == 64 && (s->ram[0x84] | (s->ram[0x85] << 8)) > 64) {
                 int ww = 32;
                 int hs = ppu->bgLayer[1].hScroll & 0x3ff, vs = ppu->bgLayer[1].vScroll & 0x3ff;
                 int mc = hs >> 4, r0 = vs >> 4;
                 uint16_t mp = ppu->bgLayer[1].tilemapAdr;
 #define VT(j, k) ppu->vram[(mp + ((r0 + (j)) & 31) * 32 + ((mc + (k)) & 31)) & 0x7fff]
-#define LV(r, k) (uint16_t)(base[((r) * ww + ((mc + (k) + d) % ww)) * 2] | (base[((r) * ww + ((mc + (k) + d) % ww)) * 2 + 1] << 8))
+#define LV(r, k) (uint16_t)(base[((r) * ww + ((mc + (k) + d + ww) % ww)) * 2] | (base[((r) * ww + ((mc + (k) + d + ww) % ww)) * 2 + 1] << 8))
                 int per = -1;                                /* the wall's period on screen, in tiles (found when needed) */
                 for (int j = 0; j <= 14; j++) {
                     int r = r0 + j + a->rdelta; if (r < 0 || r >= rows) continue;
@@ -646,8 +683,10 @@ static void popn_ws_hook(Ppu *ppu, void *user) {
                     }
                     for (int k = -8; k <= 24; k++) {
                         int kk = k;
-                        if (k < 0 || k > 16) {
-                            if (!per) continue;
+                        if ((k < 0 || k > 16) && !per) {
+                            int at = (mp + ((r0 + j) & 31) * 32 + ((mc + k) & 31)) & 0x7fff;
+                            if ((ppu->wsVramEpoch[at] & 0x7fff) != ppu->wsEpoch) continue;
+                        } else if (k < 0 || k > 16) {
                             kk = ((k % per) + per) % per; if (kk == 0) kk = per < 16 ? per : 0;
                         }
                         int i = r * ww + ((mc + k + d) % ww + ww) % ww; uint16_t v = VT(j, kk);
@@ -743,7 +782,7 @@ static void popn_ws_hook(Ppu *ppu, void *user) {
             ppu->wsSrc[0].clamp = true; ppu->wsSrc[0].lxMin = h - cam_r; ppu->wsSrc[0].lxMax = h - cam_r + w_px;
             ppu->wsRefH = h; ppu->wsCamLine = 1;
             if (!ppu->wsSrc[1].valid && ppu->bgLayer[1].bigTiles && !ppu->bgLayer[1].tilemapWider) {
-                ws_back_from_vram(ppu);
+                ws_back_from_vram(ppu, s->ram);
                 if ((ppu->bgLayer[1].hScroll & 0x3ff) == h) {
                     ppu->wsSrc[1].clamp = true; ppu->wsSrc[1].lxMin = ppu->wsSrc[0].lxMin; ppu->wsSrc[1].lxMax = ppu->wsSrc[0].lxMax;
                 }
@@ -815,10 +854,8 @@ void hw_set_widescreen(int extra, int profile) {
 }
 int hw_get_pixels_wide(uint8_t *px) { return ppu_putPixelsWide(g->ppu, px); }
 const uint16_t *hw_line_hscroll(int layer) { return g->ppu->wsLineH[layer & 1]; }
-int hw_bg_vscroll(int layer) { return g->ppu->bgLayer[layer & 3].vScroll & 0x3ff; }
 const uint16_t *hw_line_vscroll(int layer) { return g->ppu->wsLineV[layer & 1]; }
 const uint32_t *hw_ws_stats(void) { g->ppu->wsStats = true; return g->ppu->wsStatObj; }
-void hw_get_samples(int16_t *s, int n) { snes_setSamples(g, s, n); }
 
 /* New native-rate (~32 kHz) stereo samples produced since the last call. */
 int hw_take_samples(int16_t *out, int max_frames) {
@@ -1001,7 +1038,7 @@ static void ip_invalidate(void) { if (g_ip[0]) g_ip[0]->valid = g_ip[1]->valid =
 static int ip_object_motion(const IpFrame *prev, const IpFrame *cur, int i, float *dx, float *dy) {
     if (!prev->has_objs || !cur->has_objs) return 0;
     unsigned t = cur->tag[i];
-    if (t < IP_OBJ_BASE || t >= IP_OBJ_BASE + IP_OBJ_BYTES - IP_OBJ_SIZE || (t - IP_OBJ_BASE) % IP_OBJ_SIZE) return 0;
+    if (t < IP_OBJ_BASE || t > IP_OBJ_BASE + IP_OBJ_BYTES - IP_OBJ_SIZE || (t - IP_OBJ_BASE) % IP_OBJ_SIZE) return 0;
     const uint8_t *a = prev->objs + (t - IP_OBJ_BASE), *b = cur->objs + (t - IP_OBJ_BASE);
     if ((a[0] | (a[1] << 8)) != (b[0] | (b[1] << 8)) || !(b[0] | b[1])) return 0;   /* another object now */
     int ax = (a[4] | (a[5] << 8)) * 256 + a[7], bx = (b[4] | (b[5] << 8)) * 256 + b[7];
@@ -1034,7 +1071,7 @@ static uint32_t ip_sprite_gfx(const Ppu *p, int i) {
 
 /* The fraction of object t's position in frame f, 0..1 (at = 7: X, 11: Y), or -1: no object */
 static float ip_object_frac(const IpFrame *f, uint16_t t, int at) {
-    if (!f->has_objs || t < IP_OBJ_BASE || t >= IP_OBJ_BASE + IP_OBJ_BYTES - IP_OBJ_SIZE || (t - IP_OBJ_BASE) % IP_OBJ_SIZE) return -1;
+    if (!f->has_objs || t < IP_OBJ_BASE || t > IP_OBJ_BASE + IP_OBJ_BYTES - IP_OBJ_SIZE || (t - IP_OBJ_BASE) % IP_OBJ_SIZE) return -1;
     const uint8_t *b = f->objs + (t - IP_OBJ_BASE);
     if (!(b[0] | b[1])) return -1;
     return b[at] / 256.0f;
@@ -1564,7 +1601,7 @@ int hw_render_interp(float t, uint8_t *out) {
     return ip_render(g->ppu, g_ip[0], g_ip[1], t, -1, -1, out);
 }
 
-/* ---- snapshots for the display thread: triple-buffered so neither side ever waits ---- */
+/* ---- snapshots for the display thread: four buffers, so neither side ever waits ---- */
 typedef struct {
     Ppu ppu;                          /* private copy: VRAM, palette, line buffers, registers */
     IpFrame cur, prev;

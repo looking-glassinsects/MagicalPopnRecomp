@@ -104,7 +104,6 @@ static const char *STR[S_COUNT][LANG_COUNT] = {
 static const char *TSTR[T_COUNT][LANG_COUNT] = {
     {"Screenshot saved", "スクリーンショットを保存しました"},
     {"F1  menu", "F1  メニュー"},
-    {"Fast-forward", "早送り"},
     {"Paused", "一時停止中"},
     {"Magical Pop'n", "マジカルポップン"},
     {"Game reset", "リセットしました"},
@@ -113,8 +112,8 @@ static const char *TSTR[T_COUNT][LANG_COUNT] = {
     {"Slot %d is empty", "スロット%dは空です"},
     {"Continuing where you left off", "前回の続きから再開しました"},
     {"Slot %d", "スロット%d"},
-    {"empty", "空き"},
     {"Could not save slot %d", "スロット%dにセーブできませんでした"},
+    {"Could not save the screenshot", "スクリーンショットを保存できませんでした"},
     {"Controller connected: %s", "コントローラー接続: %s"},
     {"Version %s of Magical Pop'n Recomp is available.\n\nUpdate now? The new version is downloaded (about 90 MB), "
      "the game is rebuilt (a minute or two) and then starts again. Your saves and settings are kept.",
@@ -621,7 +620,10 @@ void menu_panel_rect(void *rect) { *(RECT *)rect = g_panel; }
 void menu_draw(void *hdcv, void *bits, int w, int h) {
     HDC dc = (HDC)hdcv;
     Canvas cv = {(uint8_t *)bits, w, h};
-    int items[MAX_ROWS], n = page_items(g_page, items);
+    /* one look at the page and row: this may run on the display thread while a key changes them */
+    const int page = g_page;
+    int items[MAX_ROWS], n = page_items(page, items), cur = g_sel;
+    if (cur >= n) cur = n - 1;
     SetBkMode(dc, TRANSPARENT);
     font_face();
 
@@ -663,7 +665,7 @@ void menu_draw(void *hdcv, void *bits, int w, int h) {
         SelectObject(dc, font);
         DeleteObject(big);
         static const int TITLE[PG_COUNT] = {S_TITLE_MAIN, S_TITLE_VIDEO, S_TITLE_AUDIO, S_TITLE_KEYS};
-        const char *pt = S(TITLE[g_page]);
+        const char *pt = S(TITLE[page]);
         wtext(dc, pt, px + pw - pad - twidth(dc, pt), text_top(dc, tcy), C_TEXT);
         rrect(&cv, (float)(px + inset), (float)(py + title_h - 1), (float)(px + pw - inset), (float)(py + title_h + 1), 1.f,
               RGB(214, 140, 182), 0, 0);
@@ -673,7 +675,7 @@ void menu_draw(void *hdcv, void *bits, int w, int h) {
     int text_dy = text_top(dc, lh / 2);
     g_row_count = n;
     for (int i = 0; i < n; i++, y += lh) {
-        int id = items[i], sel = i == g_sel;
+        int id = items[i], sel = i == cur;
         int rx = px + inset, rw = pw - 2 * inset;
         g_row_rect[i].left = rx; g_row_rect[i].top = y; g_row_rect[i].right = rx + rw; g_row_rect[i].bottom = y + lh;
         if (sel) rrect(&cv, (float)rx, y + 2.f, (float)(rx + rw), (float)(y + lh - 2), (lh - 4) * .5f, C_BAR, 0, 0);
@@ -713,15 +715,15 @@ void menu_draw(void *hdcv, void *bits, int w, int h) {
     }
     else if (g_status >= 0) { note = S(g_status); note_c = C_ALERT; }
     else {
-        int id = items[g_sel];
+        int id = items[cur];
         if (id < (int)(sizeof NOTE / sizeof NOTE[0])) note = NOTE[id][g_set.language];
-        if (!note) note = S(g_page == PG_MAIN ? S_HINT_MAIN : S_HINT_SUB);
+        if (!note) note = S(page == PG_MAIN ? S_HINT_MAIN : S_HINT_SUB);
     }
     y += lh / 4;
     rrect(&cv, (float)(px + inset), (float)(y - 1), (float)(px + pw - inset), (float)(y + 1), 1.f, RGB(214, 140, 182), 0, 0);
     int sl = lh * 8 / 10;
     fit_text(dc, note, px + pad, y + sl / 4, sl, pw - 2 * pad, fh * 3 / 4, note_c);
-    fit_text(dc, S(g_page == PG_MAIN ? S_FOOT_MAIN : S_FOOT_SUB), px + pad, y + sl / 4 + sl, sl, pw - 2 * pad, fh * 3 / 4, C_FOOT);
+    fit_text(dc, S(page == PG_MAIN ? S_FOOT_MAIN : S_FOOT_SUB), px + pad, y + sl / 4 + sl, sl, pw - 2 * pad, fh * 3 / 4, C_FOOT);
     SelectObject(dc, GetStockObject(SYSTEM_FONT));
     DeleteObject(font); DeleteObject(small);
     GdiFlush();

@@ -108,6 +108,7 @@ void snes_setSamples(Snes* snes, int16_t* sampleData, int samplesPerFrame);
 int snes_saveBattery(Snes* snes, uint8_t* data);
 bool snes_loadBattery(Snes* snes, uint8_t* data, int size);
 int snes_saveState(Snes* snes, uint8_t* data);
+bool snes_checkState(Snes* snes, const uint8_t* data, int size); // [recomp]
 bool snes_loadState(Snes* snes, uint8_t* data, int size);
 
 #endif

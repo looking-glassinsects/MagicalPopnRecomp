@@ -134,8 +134,7 @@ struct Ppu {
   uint8_t pixelBuffer[512 * 4 * 239 * 2];
   uint8_t pixelOutputFormat;
   // [widescreen] extra columns rendered on each side (0 = off), and which BG layers may
-  // extend (bit n = BG n+1; a layer that doesn't extend is transparent outside 0..255);
-  // bit 4 = don't extend layers whose horizontal scroll is 0 (HUDs, still pictures)
+  // extend (bit n = BG n+1; a layer that doesn't extend is transparent outside 0..255)
   int wsExtra;
   uint8_t wsBgMask;
   // [widescreen] per-frame hook (called before line 1) that may provide tile sources for
@@ -153,7 +152,7 @@ struct Ppu {
   bool wsBlank;
   int wsEdgeScroll; // [widescreen] BG1 scroll on the camera's line (wsCamLine) this picture: the level edges (lxMin/lxMax) are relative to it
   int wsRefH;       // [widescreen] the (10-bit) BG1 scroll the level edges were worked out for
-  bool wsDebugLayers;
+  bool wsDebugLayers;           // [widescreen] debug: color extension pixels by the layer that produced them
   int wsCamLine;                // [widescreen] line whose scroll is the camera's (the level edges follow it)
   uint8_t wsDebugHide;         // [widescreen] debug: BG layers (bit n = BG n+1) not drawn at all
   bool wsNoRecord;             // [widescreen] set while drawing an in-between picture
@@ -168,7 +167,7 @@ struct Ppu {
   uint16_t wsLineH[2][240];     // [widescreen] BG1/BG2 horizontal scroll of each line of the last frame
   uint16_t wsLineV[2][240];     // [widescreen] ...and vertical scroll (tests)
   int wsPgY[4], wsPgH[4], wsPg[4]; // [widescreen] page found for the line being drawn (cache)
-  uint8_t wsLineLayer[256 + 2 * PPU_WS_MAX]; // [widescreen] layer shown per dot on the current line   // debug: color extension pixels by the layer that produced them
+  uint8_t wsLineLayer[256 + 2 * PPU_WS_MAX]; // [widescreen] layer shown per dot on the current line
   bool noPixelBuffer;          // [recomp] the host only uses the wide output (wsBuffer): pixelBuffer isn't written
   struct {
     bool valid;

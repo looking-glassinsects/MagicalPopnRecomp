@@ -90,7 +90,7 @@ static inline void ppu_wsStampVram(Ppu* ppu, uint16_t adr) {
 }
 
 Ppu* ppu_init(Snes* snes) {
-  Ppu* ppu = malloc(sizeof(Ppu));
+  Ppu* ppu = calloc(1, sizeof(Ppu)); // [recomp] zeroed: the [widescreen] fields aren't part of ppu_reset
   ppu->snes = snes;
   ppu_setPixelOutputFormat(ppu, ppu_pixelOutputFormatBGRX);
   ppu->wsExtra = 0;      // [widescreen] off until the host enables it
@@ -215,10 +215,12 @@ void ppu_reset(Ppu* ppu) {
 }
 
 void ppu_handleState(Ppu* ppu, StateHandler* sh) {
-  // [widescreen] after a save or load, all of VRAM counts as written for the current room (but
-  // not as a complete set-up)
-  for(int i = 0; i < 0x8000; i++) ppu->wsVramEpoch[i] = ppu->wsEpoch & 0x7fff;
-  ppu->wsInLoad = false;
+  if(!sh->saving) {
+    // [widescreen] after a load, all of VRAM counts as written for the current room (but not as a
+    // complete set-up), unless the host has better information (hw_ws_state_load)
+    for(int i = 0; i < 0x8000; i++) ppu->wsVramEpoch[i] = ppu->wsEpoch & 0x7fff;
+    ppu->wsInLoad = false;
+  }
   sh_handleBools(sh,
     &ppu->vramIncrementOnHigh, &ppu->cgramSecondWrite, &ppu->oamInHigh, &ppu->oamInHighWritten, &ppu->oamSecondWrite,
     &ppu->objPriority, &ppu->timeOver, &ppu->rangeOver, &ppu->objInterlace, &ppu->m7largeField, &ppu->m7charFill,
@@ -235,6 +237,10 @@ void ppu_handleState(Ppu* ppu, StateHandler* sh) {
     &ppu->fixedColorR, &ppu->fixedColorG, &ppu->fixedColorB, &ppu->brightness, &ppu->mode,
     &ppu->ppu1openBus, &ppu->ppu2openBus, NULL
   );
+  if(!sh->saving) { // [recomp] these index tables: keep them in range whatever a damaged file holds
+    ppu->mode &= 7; ppu->objSize &= 7; ppu->vramRemapMode &= 3; ppu->brightness &= 15;
+    ppu->fixedColorR &= 0x1f; ppu->fixedColorG &= 0x1f; ppu->fixedColorB &= 0x1f;
+  }
   sh_handleWords(sh,
     &ppu->vramPointer, &ppu->vramIncrement, &ppu->vramReadBuffer, &ppu->objTileAdr1, &ppu->objTileAdr2,
     &ppu->hCount, &ppu->vCount, NULL
@@ -319,7 +325,7 @@ unsigned ppuAuditEdge, ppuAuditHoles;
 // [recomp] Per-line BG layer buffers. Each BG layer's line is decoded once, before its pixels are
 // composed: bgLine[layer][x + PPU_WS_MAX] is the pixel (cgram index, 0 = transparent) with the
 // tile's priority in bit 15, exactly what ppu_getPixel would fetch for that layer at x. Used in the
-// modes without offset-per-tile, hires or mode 7 (bgLineOn); ppu_getPixel then only looks pixels up.
+// modes without offset-per-tile, hires or mode 7 (bgLineOn); the others go dot by dot through ppu_getPixel.
 static PPU_THREAD_LOCAL uint16_t bgLine[4][256 + 2 * PPU_WS_MAX];
 static PPU_THREAD_LOCAL bool bgLineOn;
 // ...and what ppu_getPixel finds at each x for the main screen [0] and the sub screen [1] (when the
@@ -813,9 +819,6 @@ static int ppu_getPixel(Ppu* ppu, int x, int y, bool sub, int* r, int* g, int* b
   int pixel = 0;
   bool outside = x < 0 || x > 255; // [widescreen]
   int wx = x < 0 ? 0 : x > 255 ? 255 : x;
-  if(bgLineOn) {   // [recomp] found for the whole line already (ppu_resolveLine)
-    layer = resLayer[sub][x + PPU_WS_MAX]; pixel = resPix[sub][x + PPU_WS_MAX];
-  } else
   for(int i = 0; i < layerCountPerMode[actMode]; i++) {
     int curLayer = layersPerMode[actMode][i];
     int curPriority = prioritysPerMode[actMode][i];
@@ -833,11 +836,7 @@ static int ppu_getPixel(Ppu* ppu, int x, int y, bool sub, int* r, int* g, int* b
     if(outside && curLayer < 4 && !(ppu->wsBgMask & (1 << curLayer)) && !ppu->wsSrc[curLayer].valid) layerActive = false;
     if((ppu->wsDebugHide >> curLayer) & 1) layerActive = false;   // [widescreen] debug: layer hidden (bit 4 = sprites)
     if(layerActive) {
-      if(curLayer < 4 && bgLineOn) {
-        // [recomp] bg layer: from this line's buffer (ppu_renderBgLines)
-        uint16_t v = bgLine[curLayer][x + PPU_WS_MAX];
-        pixel = (v && (v >> 15) == curPriority) ? (v & 0x7fff) : 0;
-      } else if(curLayer < 4) {
+      if(curLayer < 4) {
         // bg layer
         int lx = x;
         int ly = y;

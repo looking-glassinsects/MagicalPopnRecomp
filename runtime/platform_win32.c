@@ -1,3 +1,4 @@
+#define _WIN32_WINNT 0x0A00
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <mmsystem.h>
@@ -8,8 +9,7 @@
 #include <math.h>
 #include <limits.h>
 #include "platform.h"
-extern volatile int hw_fine_on;     /* hw.c: half-pixel pictures on (off when they take too long here) */
-extern volatile double hw_fine_budget_ms;   /* hw.c: the time there is to draw one */
+#include "hw.h"
 #include "settings.h"
 #include "menu.h"
 #include "pad.h"
@@ -86,10 +86,29 @@ void plat_sleep_until_ms(double t) {
     }
 }
 
+/* fullscreen: fill the monitor the window is on */
+static int cover_monitor(void) {
+    MONITORINFO mi = {sizeof mi};
+    if (!GetMonitorInfoW(MonitorFromWindow(g_wnd, MONITOR_DEFAULTTOPRIMARY), &mi)) return 0;
+    SetWindowPos(g_wnd, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right - mi.rcMonitor.left,
+                 mi.rcMonitor.bottom - mi.rcMonitor.top, SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+    return 1;
+}
+
 static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     pad_message(msg, wp, lp);
     switch (msg) {
     case WM_CLOSE: g_quit = 1; return 0;
+    case WM_SYSCOMMAND:                     /* a tap on Alt would open the (missing) menu bar and stop the game */
+        if ((wp & 0xFFF0) == SC_KEYMENU && lp != ' ') return 0;
+        break;
+    case WM_DISPLAYCHANGE: if (g_is_fullscreen) cover_monitor(); break;
+    case WM_DPICHANGED:                     /* moved to a monitor with another scale */
+        if (!g_is_fullscreen) {
+            const RECT *r = (const RECT *)lp;
+            SetWindowPos(h, NULL, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        return 0;
     case WM_SYSKEYDOWN:
         if (wp == VK_RETURN) { plat_toggle_fullscreen(); return 0; }   /* Alt+Enter */
         if (wp == VK_F10) return 0;
@@ -124,7 +143,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (LOWORD(lp) == HTCLIENT && g_is_fullscreen && GetTickCount() - g_last_mouse > 1500) { SetCursor(NULL); return TRUE; }
         break;
     case WM_MOVE:
-        if (!g_is_fullscreen && !IsIconic(h)) {
+        if (!g_is_fullscreen && !IsIconic(h) && !IsZoomed(h)) {
             RECT r; GetWindowRect(h, &r); g_set.win_x = r.left; g_set.win_y = r.top;
         }
         break;
@@ -135,9 +154,21 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(h, msg, wp, lp);
 }
 
+static void client_size_for_scale(int *w, int *h);
+static int g_shown_scale;               /* the window size option as last applied */
+static int window_dpi(void) { UINT d = g_wnd ? GetDpiForWindow(g_wnd) : GetDpiForSystem(); return d < 96 ? 96 : (int)d; }
+
+static void window_rect_for_scale(RECT *r) {
+    int cw, ch; client_size_for_scale(&cw, &ch);
+    SetRect(r, 0, 0, cw, ch);
+    AdjustWindowRectExForDpi(r, WS_OVERLAPPEDWINDOW, FALSE, 0, (UINT)window_dpi());
+}
+
 static void client_size_for_scale(int *w, int *h) {
     double base_w = (256 + 2 * settings_ws_extra()) * settings_par();
-    *w = (int)(base_w * g_set.scale + 0.5); *h = 224 * g_set.scale;
+    /* sizes follow the monitor's scale (150%: 2x becomes 3 screen pixels per dot), in whole pixels */
+    int n = g_set.scale * window_dpi() / 96;
+    *w = (int)(base_w * n + 0.5); *h = 224 * n;
 }
 
 static GLuint make_tex(int w, int h, int linear) {
@@ -160,9 +191,7 @@ int plat_init(const char *title) {
     wc.hCursor = LoadCursor(NULL, IDC_ARROW); wc.hbrBackground = NULL;
     wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
     RegisterClassW(&wc);
-    int cw, ch; client_size_for_scale(&cw, &ch);
-    RECT r = {0, 0, cw, ch};
-    AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
+    RECT r; window_rect_for_scale(&r); g_shown_scale = g_set.scale;
     int x = CW_USEDEFAULT, y = CW_USEDEFAULT;
     if (g_set.win_x != -32000 && g_set.win_y != -32000) {       /* restore position if it's on a monitor */
         POINT pt = {g_set.win_x + 40, g_set.win_y + 20};
@@ -172,6 +201,10 @@ int plat_init(const char *title) {
     g_wnd = CreateWindowW(wc.lpszClassName, wtitle, WS_OVERLAPPEDWINDOW, x, y, r.right - r.left, r.bottom - r.top,
                           NULL, NULL, inst, NULL);
     if (!g_wnd) return 0;
+    if (window_dpi() != (int)GetDpiForSystem()) {               /* it opened on a monitor with another scale */
+        window_rect_for_scale(&r);
+        SetWindowPos(g_wnd, NULL, 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
 
     g_dc = GetDC(g_wnd);
     PIXELFORMATDESCRIPTOR pfd = {sizeof pfd, 1, PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER, PFD_TYPE_RGBA, 32};
@@ -195,7 +228,7 @@ int plat_init(const char *title) {
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 2, 0, GL_BGRA_EXT, GL_UNSIGNED_BYTE, scan);
 
     {
-        char ini[MAX_PATH + 32]; plat_exe_dir(ini, MAX_PATH);
+        char ini[MAX_PATH * 3 + 32]; plat_exe_dir(ini, MAX_PATH * 3);
         strcat(ini, "\\settings.ini");
         pad_init(g_wnd, ini);
     }
@@ -241,6 +274,7 @@ static uint32_t g_pad_prev;
 static void poll_pad_edges(uint32_t w) {
     uint32_t down = w & ~g_pad_prev;
     g_pad_prev = w;
+    if (!plat_focused()) return;                        /* the controller is being used in another program */
     if (menu_pad_setup_active()) return;                /* the setup reads the controller itself */
     if (down & VPB(VP_MENU)) g_flags |= PF_MENU;
     if (!menu_is_open()) return;
@@ -264,9 +298,11 @@ int plat_pump(void) {
 
 uint16_t plat_buttons(void) {
     uint16_t m = 0;
-    if (plat_focused())
-        for (int i = 0; i < BTN_COUNT; i++) if (g_set.keys[i] && key(g_set.keys[i])) m |= (uint16_t)(1 << i);
+    if (!plat_focused()) return 0;
+    for (int i = 0; i < BTN_COUNT; i++) if (g_set.keys[i] && key(g_set.keys[i])) m |= (uint16_t)(1 << i);
     uint32_t p = pad_state();
+    static DWORD awake_tick;                            /* Windows doesn't count a controller as activity: keep the screen on */
+    if (p && GetTickCount() - awake_tick > 20000) { awake_tick = GetTickCount(); SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED); }
     static const int MAP[][2] = {{VP_SOUTH, BTN_B}, {VP_EAST, BTN_A}, {VP_WEST, BTN_Y}, {VP_NORTH, BTN_X},   /* positions */
                                  {VP_L, BTN_L}, {VP_R, BTN_R}, {VP_SELECT, BTN_SELECT}, {VP_START, BTN_START},
                                  {VP_UP, BTN_UP}, {VP_DOWN, BTN_DOWN}, {VP_LEFT, BTN_LEFT}, {VP_RIGHT, BTN_RIGHT}};
@@ -284,10 +320,10 @@ int plat_fast_forward(void) {
 /* ---------------------------------------------------------------- display */
 void plat_apply_display(void) {
     if (g_is_fullscreen != g_set.fullscreen) { plat_toggle_fullscreen(); return; }
-    if (!g_is_fullscreen) {
-        int cw, ch; client_size_for_scale(&cw, &ch);
-        RECT r = {0, 0, cw, ch};
-        AdjustWindowRect(&r, (DWORD)GetWindowLongW(g_wnd, GWL_STYLE), FALSE);
+    const int resized = g_shown_scale != g_set.scale; g_shown_scale = g_set.scale;
+    if (!g_is_fullscreen && (resized || !IsZoomed(g_wnd))) {    /* maximised: only choosing a window size changes it */
+        if (IsZoomed(g_wnd)) ShowWindow(g_wnd, SW_RESTORE);
+        RECT r; window_rect_for_scale(&r);
         SetWindowPos(g_wnd, NULL, 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER);
     }
     plat_redraw();
@@ -296,13 +332,11 @@ void plat_apply_display(void) {
 void plat_toggle_fullscreen(void) {
     DWORD style = (DWORD)GetWindowLongW(g_wnd, GWL_STYLE);
     if (!g_is_fullscreen) {
-        MONITORINFO mi = {sizeof mi};
-        if (GetWindowPlacement(g_wnd, &g_wp) && GetMonitorInfoW(MonitorFromWindow(g_wnd, MONITOR_DEFAULTTOPRIMARY), &mi)) {
+        g_is_fullscreen = 1;                /* before the window moves: WM_MOVE keeps the windowed position */
+        if (GetWindowPlacement(g_wnd, &g_wp)) {
             SetWindowLongW(g_wnd, GWL_STYLE, (LONG)(style & ~WS_OVERLAPPEDWINDOW));
-            SetWindowPos(g_wnd, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right - mi.rcMonitor.left,
-                         mi.rcMonitor.bottom - mi.rcMonitor.top, SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+            cover_monitor();
         }
-        g_is_fullscreen = 1;
     } else {
         SetWindowLongW(g_wnd, GWL_STYLE, (LONG)(style | WS_OVERLAPPEDWINDOW));
         SetWindowPlacement(g_wnd, &g_wp);
@@ -360,10 +394,16 @@ static void text_render(TextImg *t, const wchar_t *text) {
     if (!bm) { DeleteDC(dc); return; }
     HGDIOBJ ob = SelectObject(dc, bm);
     memset(bits, 0, (size_t)t->tw * t->th * 4);
-    HFONT f = (HFONT)menu_make_font(t->font_px);        /* the menu's typeface */
+    int px = t->font_px * window_dpi() / 96;
+    HFONT f = (HFONT)menu_make_font(px);                /* the menu's typeface */
     HGDIOBJ of = SelectObject(dc, f);
     SetBkMode(dc, TRANSPARENT); SetTextColor(dc, RGB(255, 255, 255));
     SIZE sz; GetTextExtentPoint32W(dc, text, (int)wcslen(text), &sz);
+    while (px > 10 && (sz.cx + 4 > t->tw || sz.cy + 4 > t->th)) {       /* smaller until it fits the bitmap */
+        HFONT s = (HFONT)menu_make_font(--px);
+        SelectObject(dc, s); DeleteObject(f); f = s;
+        GetTextExtentPoint32W(dc, text, (int)wcslen(text), &sz);
+    }
     TextOutW(dc, 2, 2, text, (int)wcslen(text));
     GdiFlush();
     uint8_t *p = (uint8_t *)bits;
@@ -570,9 +610,8 @@ static uint8_t g_dt_buf[1088 * 448 * 4];
 static volatile LONG g_dt_fps = 120;
 /* put the display thread's new picture (render's result r: width, plus HW_FINE_TALL when it has
  * 448 rows) on the game texture; 0 if there was none */
-#define DT_TALL 0x10000                     /* = HW_FINE_TALL */
 static int dt_upload(int r) {
-    int w = r & 0xFFFF, h = (r & DT_TALL) ? 448 : 224;
+    int w = r & 0xFFFF, h = (r & HW_FINE_TALL) ? 448 : 224;
     if (w <= 0 || w > 544) return 0;
     g_frame_w = w; g_frame_tw = 2 * w; g_frame_th = h;
     glBindTexture(GL_TEXTURE_2D, t_game);

@@ -16,7 +16,6 @@ void rt_stop(Cpu *c, uint32_t pc);
 void rt_soft_irq(Cpu *c, uint32_t pc, int cop);
 uint32_t canon24(uint32_t addr);
 GenFn gen_lookup(uint32_t addr, int m, int x);
-GenFn gen_lookup_any(uint32_t addr, int *m, int *x);
 
 #include "hw.h"
 extern int rt_ws_extra;     /* widescreen columns per side the game should draw sprites into (0 = off) */

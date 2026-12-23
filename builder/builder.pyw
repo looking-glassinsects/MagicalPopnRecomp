@@ -48,8 +48,11 @@ T = {
     "ready": ("Ready", "準備完了"),
     "building": ("Building", "ビルド中"),
     "done": ("Finished. Press Play.", "完成しました。プレイを押してください。"),
+    "cancelling": ("Cancelling", "キャンセル中"),
     "cancelled": ("Cancelled", "キャンセルしました"),
     "failed": ("Build failed. See Details.", "ビルドに失敗しました。詳細を確認してください。"),
+    "cant_start": ("Windows did not start the game. Antivirus software may be blocking it.",
+                   "ゲームを起動できませんでした。セキュリティソフトがブロックしている可能性があります。"),
     "compiler_ok": ("Compiler ready", "コンパイラ準備完了"),
     "compiler_missing": ("The toolchain folder is missing. Extract the download again.",
                          "toolchain フォルダがありません。ダウンロードを再展開してください。"),
@@ -89,7 +92,8 @@ DEFAULT_OUT = APP_DIR if FROZEN else APP_DIR / "MagicalPopn"
 def load_prefs():
     try:
         p = json.loads(PREFS.read_text(encoding="utf-8"))
-    except Exception:
+        p = {"lang": int(p["lang"] == 1), "rom": str(p.get("rom") or "")}
+    except Exception:                           # none yet, or damaged
         lang = 1 if (locale.getlocale()[0] or "").lower().startswith(("ja", "japanese")) else 0
         p = {"lang": lang, "rom": ""}
     p["out"] = str(DEFAULT_OUT)
@@ -102,8 +106,11 @@ PERSIST = True      # False while updating a game: that run's ROM and folder are
 def save_prefs(p):
     if not PERSIST:
         return
-    PREFS.parent.mkdir(parents=True, exist_ok=True)
-    PREFS.write_text(json.dumps(p, indent=1, ensure_ascii=False), encoding="utf-8")
+    try:
+        PREFS.parent.mkdir(parents=True, exist_ok=True)
+        PREFS.write_text(json.dumps(p, indent=1, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass                                    # not remembered next time, but this build still works
 
 
 def enable_file_drop(root, callback):
@@ -157,11 +164,11 @@ class App:
         # update mode (started by the game's "update now"): build the given ROM into the game's
         # folder, then delete that copy of the ROM, start the game and close
         self.update_mode = update
+        self.update_rom = initial_rom if update else None      # the only file ever deleted
         self.q = queue.Queue()
         self.worker = None
         self.cancel_flag = False
         self.rom_info = None
-        self.result = None
         self.compiler_ok = toolchain.available()
         self.autostart = bool(initial_rom)
 
@@ -182,8 +189,7 @@ class App:
     def dropped(self, paths):
         if self.worker or not paths:
             return
-        self.prefs["rom"] = paths[0]
-        save_prefs(self.prefs)
+        self.set_rom(paths[0])
         self.refresh_rom()
         if self.rom_info and self.rom_info["is_popn"] and self.compiler_ok:
             self.start_build()
@@ -255,7 +261,8 @@ class App:
         top = ttk.Frame(card, style="Card.TFrame")
         top.pack(fill="x")
         ttk.Label(top, text=self.t("rom"), style="Card.TLabel", font=(self.font[0], 10, "bold")).pack(side="left")
-        ttk.Button(top, text=self.t("choose"), style="Soft.TButton", command=self.choose_rom).pack(side="right")
+        self.rom_btn = ttk.Button(top, text=self.t("choose"), style="Soft.TButton", command=self.choose_rom)
+        self.rom_btn.pack(side="right")
         self.rom_label = ttk.Label(card, text="", style="Card.TLabel", wraplength=480, justify="left")
         self.rom_label.pack(anchor="w", pady=(8, 2))
         self.rom_detail = ttk.Label(card, text=self.t("drop_hint"), style="Dim.TLabel", wraplength=480, justify="left")
@@ -265,7 +272,8 @@ class App:
         card2.pack(fill="x", padx=14, pady=6)
         row = ttk.Frame(card2, style="Card.TFrame"); row.pack(fill="x")
         ttk.Label(row, text=self.t("output"), style="Card.TLabel", font=(self.font[0], 10, "bold")).pack(side="left")
-        ttk.Button(row, text=self.t("choose"), style="Soft.TButton", command=self.choose_out).pack(side="right")
+        self.out_btn = ttk.Button(row, text=self.t("choose"), style="Soft.TButton", command=self.choose_out)
+        self.out_btn.pack(side="right")
         self.out_label = ttk.Label(card2, text=show_path(self.prefs["out"]), style="Dim.TLabel", wraplength=480)
         self.out_label.pack(anchor="w", pady=(6, 8))
         ttk.Label(card2, text=self.t("build_note"), style="Dim.TLabel", wraplength=480).pack(anchor="w")
@@ -321,9 +329,13 @@ class App:
         p = filedialog.askopenfilename(title=self.t("rom"), filetypes=[
             ("SNES ROM", "*.sfc *.smc *.swc *.fig *.zip"), ("All files", "*.*")])
         if p:
-            self.prefs["rom"] = p
-            save_prefs(self.prefs)
+            self.set_rom(p)
             self.refresh_rom()
+
+    def set_rom(self, path):
+        self.prefs["rom"] = path
+        self.update_mode = False                  # the user's own ROM now: an ordinary build
+        save_prefs(self.prefs)
 
     def choose_out(self):
         p = filedialog.askdirectory(title=self.t("output"), initialdir=self.prefs["out"])
@@ -360,6 +372,8 @@ class App:
         busy = self.worker is not None
         self.build_btn.config(text=self.t("cancel") if busy else self.t("build"),
                               state="normal" if (busy or (self.rom_info and self.compiler_ok)) else "disabled")
+        for b in (self.rom_btn, self.out_btn):
+            b.config(state="disabled" if busy else "normal")
         self.play_btn.config(state="normal" if (not busy and self.exe_path().exists()) else "disabled")
         self.open_btn.config(state="normal" if pathlib.Path(self.prefs["out"]).exists() else "disabled")
 
@@ -367,6 +381,7 @@ class App:
     def start_build(self):
         if self.worker:
             self.cancel_flag = True
+            self.status.config(text=self.t("cancelling"))
             return
         if not self.compiler_ok:
             messagebox.showinfo(self.t("title"), self.t("need_compiler"))
@@ -401,6 +416,7 @@ class App:
             self.q.put(("failed", self.t("not_writable")))
         except Exception as e:
             self.q.put(("log", traceback.format_exc()))
+            self.q.put(("log", str(e)))                       # last, so it is what Details shows
             self.q.put(("failed", str(e)))
 
     def poll(self):
@@ -410,23 +426,23 @@ class App:
                 kind = msg[0]
                 if kind == "progress":
                     self.progress["value"] = msg[1]
-                    self.status.config(text=msg[2].strip())
+                    if not self.cancel_flag:
+                        self.status.config(text=msg[2].strip())
                 elif kind == "log":
                     self.log_text.insert("end", msg[1] + "\n")
                     self.log_text.see("end")
                 elif kind in ("done", "cancelled", "failed"):
                     self.worker = None
                     if kind == "done":
-                        self.result = msg[1]
                         self.progress["value"] = 1.0
                         self.status.config(text=f"{self.t('done')}   ({msg[1]['routines']} {self.t('routines')})")
                         if self.update_mode:
                             try:
-                                os.remove(self.prefs["rom"])
+                                os.remove(self.update_rom)
                             except OSError:
                                 pass
-                            self.play()
-                            self.root.after(400, self.root.destroy)
+                            if self.play():
+                                self.root.after(400, self.root.destroy)
                     elif kind == "cancelled":
                         self.status.config(text=self.t("cancelled"))
                     elif msg[1] == self.t("not_writable"):
@@ -442,8 +458,13 @@ class App:
 
     def play(self):
         exe = self.exe_path()
-        if exe.exists():
+        try:
             subprocess.Popen([str(exe)], cwd=str(exe.parent))
+            return True
+        except OSError as e:
+            self.log_text.insert("end", f"{e}\n")
+            self.status.config(text=self.t("cant_start"))
+            return False
 
     def open_folder(self):
         p = pathlib.Path(self.prefs["out"])

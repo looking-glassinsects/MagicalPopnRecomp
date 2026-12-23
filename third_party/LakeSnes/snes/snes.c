@@ -107,6 +107,11 @@ void snes_handleState(Snes* snes, StateHandler* sh) {
   sh_handleInts(sh, &snes->ramAdr, &snes->frames, NULL);
   sh_handleLongLongs(sh, &snes->cycles, &snes->syncCycle, NULL);
   sh_handleDoubles(sh, &snes->apuCatchupCycles, NULL);
+  if(!sh->saving) { // [recomp] a damaged file must not send the timing loop or $2180 out of range
+    snes->hPos &= ~1; if(snes->hPos >= 1364) snes->hPos = 0;
+    if(snes->vPos >= (snes->palTiming ? 313 : 263)) snes->vPos = 0;
+    snes->ramAdr &= 0x1ffff;
+  }
   sh_handleByteArray(sh, snes->ram, 0x20000);
   // components
   cpu_handleState(snes->cpu, sh);
@@ -182,7 +187,7 @@ void snes_runCycles(Snes* snes, int cycles) {
       cpu_setIrq(snes->cpu, true);
     }
     snes->irqCondition = condition;
-    if(snes->autoJoyTimer > 0) { snes->autoJoyTimer -= 2 * n; if(snes->autoJoyTimer < 0) snes->autoJoyTimer = 0; }
+    snes->autoJoyTimer = snes->autoJoyTimer > 2 * n ? snes->autoJoyTimer - 2 * n : 0;
     snes->hPos += 2 * n;
     steps -= n;
   }

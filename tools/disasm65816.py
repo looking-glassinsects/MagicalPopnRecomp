@@ -52,7 +52,6 @@ class Tracer:
         self.labels = {}         # addr -> name
         self.funcs = {}          # addr -> {"m","x","callers"}
         self.unresolved = []
-        self.conflicts = []
         self.work = deque()
         self.seen = set()        # (addr, m, x, php)
         self.tables = {}         # indirect-jump insn addr -> list of canonical targets
@@ -124,8 +123,7 @@ class Tracer:
             for i in range(size):
                 prev = self.owner.get(fo + i)
                 if prev is not None and prev != pc and prev != -1:
-                    self.conflicts.append(f"${pc:06X} (m{m}x{x}) overlaps insn at ${prev:06X}")
-                    break
+                    break                                 # overlaps another instruction
                 self.owner[fo + i] = pc
             self.insns[pc] = [mn, mode, size, txt, m, x, None]
 

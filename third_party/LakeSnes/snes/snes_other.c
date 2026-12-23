@@ -180,6 +180,16 @@ int snes_saveState(Snes* snes, uint8_t* data) {
   return size;
 }
 
+// [recomp] would snes_loadState take this? (asked before the running game is given up for it)
+bool snes_checkState(Snes* snes, const uint8_t* data, int size) {
+  StateHandler* sh = sh_init(false, data, size);
+  uint32_t id = 0, version = 0, length = 0;
+  sh_handleInts(sh, &id, &version, &length, NULL);
+  bool cartMatch = cart_handleTypeState(snes->cart, sh);
+  sh_free(sh);
+  return id == 0x4653534c && version == stateVersion && length == (uint32_t)size && cartMatch;
+}
+
 bool snes_loadState(Snes* snes, uint8_t* data, int size) {
   StateHandler* sh = sh_init(false, data, size);
   uint32_t id = 0, version = 0, length = 0;

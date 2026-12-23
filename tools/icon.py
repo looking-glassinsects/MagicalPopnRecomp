@@ -9,6 +9,6 @@ def _repo():
     return pathlib.Path(__file__).resolve().parent.parent
 
 
-def make_ico(sizes=None):
-    """Bytes of the multi-size .ico (all sizes; `sizes` is accepted for compatibility)."""
+def make_ico():
+    """Bytes of the multi-size .ico."""
     return (_repo() / "assets" / "icon.ico").read_bytes()

@@ -19,11 +19,11 @@ int      plat_pop_key(int *vk);                 /* menu input queue (keyboard VK
 void     plat_clear_keys(void);
 
 void     plat_present(const uint8_t *bgrx, int width);   /* new frame (224 lines) -> screen */
-void     plat_redraw(void);
+void     plat_redraw(void);                     /* re-present the last frame (menu, pause) */
 /* motion smoothing: a thread that shows render(when, out) on every refresh (NULL stops it) */
 void     plat_display_thread(int (*render)(double when_ms, uint8_t *bgrx));
 void     plat_display_rate(int fps);    /* pictures per second the display thread aims for */
-int      plat_display_thread_running(void);                     /* re-present the last frame (menu, pause) */
+int      plat_display_thread_running(void);
 void     plat_apply_display(void);              /* after window size / fullscreen / vsync changes */
 void     plat_toggle_fullscreen(void);
 void     plat_toast(const char *utf8);          /* short message in the corner */

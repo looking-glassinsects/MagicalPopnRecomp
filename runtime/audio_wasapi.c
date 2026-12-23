@@ -4,6 +4,7 @@
 #include <mmdeviceapi.h>
 #include <audioclient.h>
 #include <string.h>
+#include <wchar.h>
 #include <math.h>
 #include "audio.h"
 
@@ -122,7 +123,20 @@ void audio_shutdown(void) { g_want = 0; audio_close(); }
 
 void audio_clear(void) { InterlockedExchange(&g_w, g_r); }
 
-double audio_latency_ms(void) { return (ring_fill() + (double)g_buf_frames) * 1000.0 / OUT_RATE; }
+/* Windows' default output is another device now (headphones plugged in, another one picked in the
+ * sound settings) while the one playing still works: looked at every two seconds */
+static int default_changed(void) {
+    static DWORD tick;
+    DWORD now = GetTickCount();
+    if (now - tick < 2000) return 0;
+    tick = now;
+    IMMDevice *d = NULL; LPWSTR a = NULL, b = NULL; int changed = 0;
+    if (FAILED(IMMDeviceEnumerator_GetDefaultAudioEndpoint(g_enum, eRender, eConsole, &d))) return 0;
+    if (SUCCEEDED(IMMDevice_GetId(d, &a)) && SUCCEEDED(IMMDevice_GetId(g_dev, &b))) changed = wcscmp(a, b) != 0;
+    CoTaskMemFree(a); CoTaskMemFree(b);
+    IMMDevice_Release(d);
+    return changed;
+}
 
 static float hermite(float x0, float x1, float x2, float x3, float t) {
     float c1 = 0.5f * (x2 - x0), c2 = x0 - 2.5f * x1 + 2.0f * x2 - 0.5f * x3, c3 = 0.5f * (x3 - x0) + 1.5f * (x1 - x2);
@@ -140,6 +154,7 @@ void audio_push(const int16_t *in, int frames, double in_rate, int volume) {
         if (!audio_open()) { audio_close(); return; }
     }
     if (!g_client) return;
+    if (default_changed()) { audio_close(); if (!audio_open()) { audio_close(); return; } }
     /* dynamic rate control: nudge the step so the ring stays near TARGET_FILL */
     int fill = ring_fill();
     if (fill > TARGET_FILL * 3) return;      /* way ahead (e.g. after a hitch): skip this block cleanly */

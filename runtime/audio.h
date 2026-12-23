@@ -9,5 +9,4 @@ int  audio_init(void);                              /* 0 if no audio device (gam
 void audio_shutdown(void);
 void audio_push(const int16_t *stereo, int frames, double in_rate, int volume);
 void audio_clear(void);                             /* drop queued audio (pause, reset, fast-forward) */
-double audio_latency_ms(void);
 void audio_stats(long *underruns, long *fill_min, long *fill_max, long *callbacks);   /* since last call */

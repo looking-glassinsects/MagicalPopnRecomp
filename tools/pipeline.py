@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -30,6 +31,7 @@ sys.path.insert(0, str(TOOLS))
 
 import msvc                     # noqa: E402,F401
 import toolchain                # noqa: E402
+from toolchain import Cancelled # noqa: E402
 import snes                     # noqa: E402
 import icon                     # noqa: E402
 from disasm65816 import trace, read_entries, code_bytes   # noqa: E402
@@ -43,20 +45,19 @@ RUNTIME_SRC = ["main.c", "rt.c", "hw.c", "platform_win32.c", "pad_win32.c", "men
 PIPELINE_VERSION = 3
 # This version of the project. A release is tagged "v" + VERSION; the game compares its own
 # VERSION with the newest release's tag to offer an update (runtime/update_win32.c).
-VERSION = "0.9.7"
+VERSION = "1.0"
 
 SESSIONS = [("attract", 1, 7200), ("menus", 1, 14400), ("menus", 2, 14400)] + \
            [("play", s, 43200) for s in range(1, 13)]
 NOWIN = 0x08000000 if os.name == "nt" else 0
 CODEMAP = REPO / "data" / "codemap.txt"
+# The console emulation (LakeSnes and the runtime) is where nearly all of a frame's time goes;
+# the recompiled game code is under 1%, so only these two get the slower -O3 compile.
+EMU_OPT = 3
 
 
 class NotWritable(Exception):
     """The install folder can't be written to."""
-
-
-class Cancelled(Exception):
-    pass
 
 
 def _hash_files(paths, extra=""):
@@ -66,12 +67,17 @@ def _hash_files(paths, extra=""):
     return h.hexdigest()[:16]
 
 
+def lakesnes_files():
+    """Everything the compiled library depends on: its sources and headers."""
+    return [LAKESNES / f for f in LAKESNES_SRC] + sorted(LAKESNES.glob("*.h"))
+
+
 def build_tracer(log=print, tc=None):
     """Build (or reuse) the trace profiler executable."""
     tc = tc or toolchain.find()
     common = WORK_HOME / "common"
     common.mkdir(parents=True, exist_ok=True)
-    tool_hash = _hash_files([RUNTIME / "trace_main.c", RUNTIME / "png_write.h"] + [LAKESNES / f for f in LAKESNES_SRC],
+    tool_hash = _hash_files([RUNTIME / "trace_main.c", RUNTIME / "png_write.h"] + lakesnes_files(),
                             extra=tc.name)
     tracer_exe = common / f"popn_trace_{tool_hash}.exe"
     if not tracer_exe.exists():
@@ -107,8 +113,100 @@ def codemap_entries(rom):
     return sorted(ok), ratio
 
 
-def build(rom_path, out_dir=None, thorough=None, force_unknown=False,
+def compile_library(tc, log=print):
+    """Compile LakeSnes (or reuse the objects of an earlier build); returns their folder."""
+    common = WORK_HOME / "common"
+    common.mkdir(parents=True, exist_ok=True)
+    lib_hash = _hash_files(lakesnes_files(), extra=f"{tc.name} O{EMU_OPT}")
+    lib_dir = common / f"lakesnes_{lib_hash}"
+    if not lib_dir.exists():
+        tmp = common / f"lakesnes_{lib_hash}.tmp"
+        if tmp.exists():
+            shutil.rmtree(tmp)
+        tmp.mkdir()
+        tc.compile([LAKESNES / f for f in LAKESNES_SRC], tmp, includes=[LAKESNES],
+                   defines=["_CRT_SECURE_NO_WARNINGS"], opt=EMU_OPT, log=log)
+        os.replace(tmp, lib_dir)
+    return lib_dir
+
+
+def run_all(cmds, cancel, cwd=None, timeout=1200):
+    """Run programs side by side; returns [(exit code, output)]. A cancelled build stops them all."""
+    procs = [subprocess.Popen(c, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
+                              creationflags=NOWIN, cwd=cwd) for c in cmds]
+    try:
+        with cf.ThreadPoolExecutor(max(1, len(procs))) as ex:
+            futs = [ex.submit(p.communicate) for p in procs]
+            end = time.time() + timeout
+            try:
+                while cf.wait(futs, timeout=0.2).not_done:
+                    if cancel():
+                        raise Cancelled()
+                    if time.time() > end:
+                        raise RuntimeError(f"{pathlib.Path(cmds[0][0]).name} didn't finish")
+            except BaseException:
+                for p in procs:
+                    if p.poll() is None:
+                        p.kill()
+                raise
+            return [(p.returncode, f.result()[0].strip()) for p, f in zip(procs, futs)]
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                p.kill()
+
+
+OLD_EXES = ["MagicalPopn.old.exe"] + [f"MagicalPopn.old{i}.exe" for i in range(2, 10)]
+
+
+def install_exe(built, exe, log=print):
+    """Put the finished game in place. It is copied under another name first, so a full disk never
+    leaves half a game where a working one was."""
+    new = exe.with_name("MagicalPopn.new.exe")
+    try:
+        shutil.copy2(built, new)
+    except OSError:
+        new.unlink(missing_ok=True)
+        raise
+    try:
+        os.replace(new, exe)
+        return
+    except OSError:
+        pass
+    # the game is probably running: Windows can't overwrite a running exe, but it can rename it
+    # (to a name not taken by an even older one that is still running too)
+    for name in OLD_EXES:
+        try:
+            os.replace(exe, exe.with_name(name))
+            break
+        except OSError:
+            continue
+    else:
+        new.unlink(missing_ok=True)
+        raise NotWritable(str(exe))
+    os.replace(new, exe)
+    log("  the game was running: the new version is installed and starts next time")
+
+
+def build(rom_path, out_dir=None, force_unknown=False,
           progress=lambda frac, msg: None, log=print, cancel=lambda: False):
+    work = []
+    try:
+        return _build(rom_path, out_dir, force_unknown, progress, log, cancel, work)
+    finally:
+        if FROZEN and work:
+            # the packaged builder keeps only what makes a rebuild faster (the play profiles),
+            # not ~140 MB of generated code and objects, nor a copy of the ROM
+            for d in ("gen", "obj"):
+                shutil.rmtree(work[0] / d, ignore_errors=True)
+            for f in ("MagicalPopn.exe", "rom.sfc", "res.o", "res.res", "res.rc", "menu_font.ttf", "popn.ico", "app.manifest"):
+                try:
+                    (work[0] / f).unlink()
+                except OSError:
+                    pass
+
+
+def _build(rom_path, out_dir, force_unknown, progress, log, cancel, work_used):
     t_start = time.time()
 
     def step(frac, msg):
@@ -132,12 +230,14 @@ def build(rom_path, out_dir=None, thorough=None, force_unknown=False,
         probe.unlink()
     except OSError as e:
         raise NotWritable(str(out)) from e
-    try:
-        (out / "MagicalPopn.old.exe").unlink()        # left by a rebuild while the game was running
-    except OSError:
-        pass
+    for name in OLD_EXES:                             # left by a rebuild while the game was running
+        try:
+            (out / name).unlink()
+        except OSError:
+            pass
     work = WORK_HOME / f"rom-{sha[:12]}"
     work.mkdir(parents=True, exist_ok=True)
+    work_used.append(work)
     (work / "rom.sfc").write_bytes(rom)
     (work / "rom_info.json").write_text(json.dumps(info, indent=1, ensure_ascii=False), encoding="utf-8")
 
@@ -145,9 +245,8 @@ def build(rom_path, out_dir=None, thorough=None, force_unknown=False,
     tc = toolchain.find()
     if tc is None:
         raise toolchain.ToolchainMissing("No C compiler found: the toolchain folder next to the builder is missing.")
+    tc.cancel = cancel
     log(f"  compiler: {tc.name}")
-    common = WORK_HOME / "common"
-    common.mkdir(parents=True, exist_ok=True)
 
     # ---------------------------------------------------------------- 2. code map / profile
     known, ratio = codemap_entries(rom)
@@ -160,7 +259,7 @@ def build(rom_path, out_dir=None, thorough=None, force_unknown=False,
         log(f"  code map matches {ratio * 100:.0f}% of this ROM: finding its code by playing it automatically")
         step(0.05, "Building the trace profiler")
         tracer_exe = build_tracer(log, tc)
-        prof = work / "profile"
+        prof = work / tracer_exe.stem.replace("popn_trace", "profile")      # another profiler plays differently
         prof.mkdir(exist_ok=True)
         total_frames = sum(f for _, _, f in SESSIONS)
         step(0.08, f"Playing the game automatically to find all code ({len(SESSIONS)} sessions)")
@@ -171,10 +270,10 @@ def build(rom_path, out_dir=None, thorough=None, force_unknown=False,
             mode, seed, frames = sess
             o = prof / f"{mode}_{seed}_{frames}.txt"
             if not o.exists():
-                r = subprocess.run([str(tracer_exe), str(work / "rom.sfc"), str(o) + ".tmp", mode, str(seed), str(frames)],
-                                   capture_output=True, text=True, creationflags=NOWIN)
-                if r.returncode:
-                    raise RuntimeError(f"trace session {mode}/{seed} failed: {r.stderr[-500:]}")
+                [(code, text)] = run_all([[str(tracer_exe), str(work / "rom.sfc"), str(o) + ".tmp", mode, str(seed), str(frames)]],
+                                         cancel, timeout=3600)
+                if code:
+                    raise RuntimeError(f"trace session {mode}/{seed} failed: {text[-500:]}")
                 os.replace(str(o) + ".tmp", o)
                 if os.path.exists(str(o) + ".tmp.exec"):
                     os.replace(str(o) + ".tmp.exec", str(o) + ".exec")
@@ -182,39 +281,35 @@ def build(rom_path, out_dir=None, thorough=None, force_unknown=False,
 
         with cf.ThreadPoolExecutor(workers) as ex:
             futs = [ex.submit(run_session, s) for s in SESSIONS]
-            for fut in cf.as_completed(futs):
-                sess, o = fut.result()
-                outputs.append(o)
-                done_frames += sess[2]
-                step(0.08 + 0.42 * done_frames / total_frames,
-                     f"  session {sess[0]} #{sess[1]} done ({done_frames * 100 // total_frames}%)")
+            try:
+                for fut in cf.as_completed(futs):
+                    sess, o = fut.result()
+                    outputs.append(o)
+                    done_frames += sess[2]
+                    step(0.08 + 0.42 * done_frames / total_frames,
+                         f"  session {sess[0]} #{sess[1]} done ({done_frames * 100 // total_frames}%)")
+            except BaseException:
+                ex.shutdown(wait=False, cancel_futures=True)
+                raise
 
     # ---------------------------------------------------------------- 3. analyze
-    # The console emulation (LakeSnes and the runtime) is where nearly all of a frame's time goes;
-    # the recompiled game code is under 1%, so only these two get the slower -O3 compile.
-    EMU_OPT = 3
-    lib_hash = _hash_files([LAKESNES / f for f in LAKESNES_SRC], extra=f"{tc.name} O{EMU_OPT}")
-    lib_dir = common / f"lakesnes_{lib_hash}"
-    if not lib_dir.exists():
-        step(0.52, "Compiling the SNES hardware library")
-        tmp = common / f"lakesnes_{lib_hash}.tmp"
-        if tmp.exists():
-            shutil.rmtree(tmp)
-        tmp.mkdir()
-        tc.compile([LAKESNES / f for f in LAKESNES_SRC], tmp, includes=[LAKESNES],
-                   defines=["_CRT_SECURE_NO_WARNINGS"], opt=EMU_OPT, log=log)
-        os.replace(tmp, lib_dir)
+    step(0.52, "Compiling the SNES hardware library")
+    lib_dir = compile_library(tc, log)
 
     (work / "popn.ico").write_bytes(icon.make_ico())
     shutil.copy2(RUNTIME / "fonts" / "menu_font.ttf", work / "menu_font.ttf")   # menu font (SIL OFL)
+    (work / "app.manifest").write_text(MANIFEST, encoding="ascii")
     rc = work / "res.rc"
+    filever = ",".join((VERSION.split(".") + ["0"] * 4)[:4])
     rc.write_text(
         '1 ICON "popn.ico"\n'
         'ROMDATA RCDATA "rom.sfc"\n'
         'MENUFONT RCDATA "menu_font.ttf"\n'
-        '1 VERSIONINFO\nFILEVERSION 1,0,0,0\nBEGIN\n BLOCK "StringFileInfo"\n BEGIN\n  BLOCK "040904B0"\n  BEGIN\n'
+        '1 24 "app.manifest"\n'
+        f'1 VERSIONINFO\nFILEVERSION {filever}\nPRODUCTVERSION {filever}\nBEGIN\n BLOCK "StringFileInfo"\n BEGIN\n  BLOCK "040904B0"\n  BEGIN\n'
         '   VALUE "FileDescription", "Magical Pop\'n (recompiled)"\n'
-        '   VALUE "ProductName", "Magical Pop\'n"\n  END\n END\n'
+        '   VALUE "ProductName", "Magical Pop\'n"\n'
+        f'   VALUE "FileVersion", "{VERSION}"\n   VALUE "ProductVersion", "{VERSION}"\n  END\n END\n'
         ' BLOCK "VarFileInfo"\n BEGIN\n  VALUE "Translation", 0x409, 1200\n END\nEND\n', encoding="ascii")
     res = tc.resource(rc, work, log=log)
 
@@ -223,7 +318,12 @@ def build(rom_path, out_dir=None, thorough=None, force_unknown=False,
     selftest_found = work / "discovered.txt"          # written by the self-test runs of exe_tmp
     if selftest_found.exists():
         selftest_found.unlink()
-    extra_files = [out / "discovered.txt"]            # code the installed game ever had to interpret
+    # code the installed game ever had to interpret (if it was built from this same ROM)
+    try:
+        same_rom = json.loads((out / "build_info.json").read_text(encoding="utf-8"))["rom"]["sha1"] == sha
+    except (OSError, ValueError, KeyError, TypeError):
+        same_rom = False
+    extra_files = [out / "discovered.txt"] if same_rom else []
     MAX_PASSES = 3
     for build_pass in range(1, MAX_PASSES + 1):
         lo, hi = (0.52, 0.97) if build_pass == 1 else (0.90, 0.97)
@@ -276,16 +376,15 @@ def build(rom_path, out_dir=None, thorough=None, force_unknown=False,
         before = set(read_entries([selftest_found]))
         tests = [["--headless", "7200"], ["--headless", "14400", "--bot", str(10 + build_pass)],
                  ["--headless", "4000", "--bot", "5", "--state-test", "3000"]]
-        procs = [subprocess.Popen([str(exe_tmp), *a], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                  creationflags=NOWIN, cwd=work) for a in tests]
-        results = []
-        for p in procs:
-            outp, _ = p.communicate(timeout=1200)
-            results.append((p.returncode, outp.strip()))
+        results = run_all([[str(exe_tmp), *a] for a in tests], cancel, cwd=work)
         for code, outp in results:
             log("  " + " | ".join(l for l in outp.splitlines() if not l.startswith(("Loaded", '"', "32K"))))
             if code != 0:
                 raise RuntimeError("The built game failed its self-test:\n" + outp)
+            # (a damaged ROM can build and then hang: the game never finishes a frame)
+            frames, lag = (re.search(rf"{k} (\d+)", outp) for k in ("frames", "lag_frames"))
+            if frames and lag and int(lag[1]) > int(frames[1]) * 0.95:
+                raise RuntimeError("The built game doesn't run: the ROM is probably damaged.\n" + outp)
         found = set(read_entries([selftest_found])) - before
         if not found or build_pass == MAX_PASSES:
             break
@@ -293,39 +392,43 @@ def build(rom_path, out_dir=None, thorough=None, force_unknown=False,
         if selftest_found not in extra_files:
             extra_files.append(selftest_found)
 
+    step(0.98, "Installing")                          # (the last moment to cancel)
+    install_exe(exe_tmp, exe, log)
+    if not same_rom:
+        (out / "discovered.txt").unlink(missing_ok=True)
+    # (a README.txt that isn't the game's stays, such as the Builder's in its own folder)
+    readme = out / "README.txt"
     try:
-        shutil.copy2(exe_tmp, exe)
+        ours = not readme.exists() or readme.read_text(encoding="utf-8", errors="replace").startswith(README_TXT[:26])
     except OSError:
-        # the game is probably running: Windows can't overwrite a running exe, but it can rename it
-        old = out / "MagicalPopn.old.exe"
-        try:
-            old.unlink()
-        except OSError:
-            pass
-        os.replace(exe, old)
-        shutil.copy2(exe_tmp, exe)
-        log("  the game was running: the new version is installed and starts next time")
-    # (in the Builder's own folder, its README.txt stays: the game's gets its own name)
-    (out / ("MagicalPopn README.txt" if (out / "Builder.exe").exists() else "README.txt")).write_text(README_TXT, encoding="utf-8")
+        ours = False
+    (readme if ours else out / "MagicalPopn README.txt").write_text(README_TXT, encoding="utf-8")
     summary = {
         "rom": info, "routines": nfuncs, "lines_of_c": nlines, "coverage_percent": round(cov_pct, 2) if n_exec else None,
         "passes": build_pass, "seconds": round(time.time() - t_start), "exe": str(exe),
         "selftest": [r[1] for r in results], "pipeline_version": PIPELINE_VERSION, "version": VERSION,
     }
     (out / "build_info.json").write_text(json.dumps(summary, indent=1, ensure_ascii=False), encoding="utf-8")
-    if FROZEN:
-        # the packaged builder keeps only what makes a rebuild faster (the play profiles),
-        # not ~140 MB of generated code and objects, nor a copy of the ROM
-        for d in ("gen", "obj"):
-            shutil.rmtree(work / d, ignore_errors=True)
-        for f in ("MagicalPopn.exe", "rom.sfc", "res.o", "res.res", "res.rc", "menu_font.ttf", "popn.ico"):
-            try:
-                (work / f).unlink()
-            except OSError:
-                pass
-    step(1.0, f"Done in {summary['seconds'] // 60}m {summary['seconds'] % 60}s: {exe}")
+    progress(1.0, "Done")
+    log(f"Done in {summary['seconds'] // 60}m {summary['seconds'] % 60}s: {exe}")
     return summary
 
+
+# UTF-8 file names (a folder in any language works) and sharp pictures at any Windows display scale
+MANIFEST = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
+      <activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage>
+    </windowsSettings>
+  </application>
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application><supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/></application>
+  </compatibility>
+</assembly>
+"""
 
 README_TXT = """Magical Pop'n (recompiled)
 ==========================
@@ -372,4 +475,9 @@ if __name__ == "__main__":
         sys.stdout.reconfigure(encoding="utf-8")
     except Exception:
         pass
-    build(a.rom, a.out, force_unknown=a.force)
+    try:
+        build(a.rom, a.out, force_unknown=a.force)
+    except NotWritable as e:
+        sys.exit(f"Can't write to {e}")
+    except (snes.RomError, toolchain.ToolchainMissing, OSError) as e:
+        sys.exit(str(e))

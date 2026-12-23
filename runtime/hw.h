@@ -42,24 +42,23 @@ uint32_t hw_interpret(HwRegs *r, uint32_t pc24, int forever, unsigned long long 
 int      hw_state_size(void);
 int      hw_save_state(uint8_t *buf);
 int      hw_load_state(uint8_t *buf, int size);
+int      hw_check_state(const uint8_t *buf, int size);   /* would hw_load_state take it? */
 
 void     hw_end_frame(void);                  /* catch up the APU */
 /* Widescreen: render `extra` more columns on each side (0 = off). profile 1 = Magical Pop'n level-map source, 0 = generic. */
 void     hw_set_widescreen(int extra, int profile);
-void     hw_set_sprite_limit(int on);
-uint32_t hw_sprite_overflow_lines(int *max_sprites, int *max_slivers);   /* 0: draw every sprite on a line */
+void     hw_set_sprite_limit(int on);         /* 0: draw every sprite on a line */
+uint32_t hw_sprite_overflow_lines(int *max_sprites, int *max_slivers);
 #define  HW_WIDE_MAX_W 544                    /* 256 + 2 * PPU_WS_MAX */
 int      hw_get_pixels_wide(uint8_t *bgrx);   /* 224 lines of (returned width) BGRX pixels */
-void     hw_get_samples(int16_t *stereo, int count);
 int      hw_take_samples(int16_t *stereo, int max_frames);   /* new ~32 kHz samples since last call */
 #define  HW_AUDIO_RATE 32040.0
 void     hw_set_buttons(uint16_t mask);       /* bit = LakeSnes button index */
 const uint8_t *hw_wram(void);
 uint16_t hw_bg_hscroll(int layer);
-const uint32_t *hw_ws_stats(void);
+const uint32_t *hw_ws_stats(void);            /* test: sprite pixels by the 4:3 edges (turns counting on) */
 const uint16_t *hw_line_hscroll(int layer);  /* test: BG1/BG2 horizontal scroll of each line (1..224) of the last frame */
-int      hw_bg_vscroll(int layer);
-const uint16_t *hw_line_vscroll(int layer);         /* test: sprite pixels by the 4:3 edges (turns counting on) */
+const uint16_t *hw_line_vscroll(int layer);
 int      hw_ws_failed(const char **info);   /* diagnostics: gameplay frame left in 4:3 */
 /* Motion smoothing: record each frame's scanline registers, then draw in-between frames. */
 void     hw_interp_enable(int on);

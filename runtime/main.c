@@ -1,7 +1,7 @@
 /* Magical Pop'n (recompiled) entry point.
  *   MagicalPopn.exe                                   play
  *   MagicalPopn.exe --headless FRAMES [--shots DIR --every N] [--wav FILE] [--bot SEED] [--ws N]
- *                   [--state-test FRAME]              automated test runs
+ *                   [--state-test FRAME] [--load-state FILE] [--rom FILE]   automated test runs
  * The ROM the build was made from is embedded as a resource (never shipped in the repo). */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <direct.h>
+#include <io.h>
 #include <time.h>
 #include <math.h>
 #include "rt.h"
@@ -28,17 +29,19 @@
 enum { EXIT_QUIT = 2, EXIT_RESET = 4, EXIT_LOAD = 5 };
 #define FRAME_MS (1000.0 / 60.0988)
 
+/* paths are UTF-8 (see the manifest in tools/pipeline.py), up to three bytes per character */
+#define PATH_CAP (MAX_PATH * 3)
+
 static Cpu g_cpu;
 static int g_headless;
 static uint32_t g_frames_run, g_max_frames, g_shot_every;
 static const char *g_shot_dir;
-static char g_dir[MAX_PATH], g_ini[MAX_PATH + 32];
+static char g_dir[PATH_CAP], g_ini[PATH_CAP + 32];
 static FILE *g_wav; static uint32_t g_wav_frames;
 static int16_t g_native[4096 * 2];
 static uint8_t g_wide[HW_WIDE_MAX_W * 224 * 4];
 static uint8_t g_mid[HW_WIDE_MAX_W * 224 * 4];     /* motion smoothing: in-between frame */
 static int g_ip_state = -1;                         /* recording in-between data (hw_interp_enable) */
-static double g_ip_cost = 1.0;                      /* ms to draw one in-between frame (average) */
 static int g_ws_override = -1;
 
 /* ================================================================ save states */
@@ -57,17 +60,17 @@ typedef struct StateHeader {
 static int g_capture_slot;          /* 0 = auto (continue), 1..9 = slots, -1 = test file */
 static int g_quit_after_capture, g_quit_wait;
 static uint8_t *g_load_buf; static int g_load_slot, g_load_size;
-static char g_test_state[MAX_PATH + 32];
+static char g_test_state[PATH_CAP + 32];
 
 static void slot_path(int slot, char *out, int size) {
     if (slot < 0) { snprintf(out, size, "%s", g_test_state); return; }
-    char dir[MAX_PATH + 16]; snprintf(dir, sizeof dir, "%s\\states", g_dir); _mkdir(dir);
+    char dir[PATH_CAP + 16]; snprintf(dir, sizeof dir, "%s\\states", g_dir); _mkdir(dir);
     if (slot == 0) snprintf(out, size, "%s\\continue.state", dir);
     else snprintf(out, size, "%s\\slot%d.state", dir, slot);
 }
 
 void state_slot_info(int slot, char *out, int size) {
-    char path[MAX_PATH + 64]; slot_path(slot, path, sizeof path);
+    char path[PATH_CAP + 64]; slot_path(slot, path, sizeof path);
     WIN32_FILE_ATTRIBUTE_DATA fa; out[0] = 0;
     if (!GetFileAttributesExA(path, GetFileExInfoStandard, &fa)) return;
     FILETIME lt; SYSTEMTIME st;
@@ -91,11 +94,14 @@ static void on_capture(const HwRegs *r, uint32_t pc) {
     hw_ws_state_save(buf + sizeof *h + h->hw_size);     /* after the console's state (older builds stop there) */
     /* write a temporary file and swap it in, so a crash or a forced close mid-write never
      * leaves a damaged state (the autosave rewrites "continue" every 10 s) */
-    char path[MAX_PATH + 64], tmp[MAX_PATH + 72]; slot_path(g_capture_slot, path, sizeof path);
+    char path[PATH_CAP + 64], tmp[PATH_CAP + 72]; slot_path(g_capture_slot, path, sizeof path);
     snprintf(tmp, sizeof tmp, "%s.tmp", path);
     size_t n = sizeof *h + h->hw_size + extra;
     FILE *f = fopen(tmp, "wb");
     int ok = f && fwrite(buf, 1, n, f) == n;
+    /* a slot, or the last save before quitting: on the disk before it replaces the old one (not
+     * for the autosave every 10 s, where waiting for a slow disk would be felt) */
+    if (ok && (g_capture_slot > 0 || g_quit_after_capture)) ok = fflush(f) == 0 && _commit(_fileno(f)) == 0;
     if (f && fclose(f) != 0) ok = 0;
     if (ok) ok = MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
     if (!ok) DeleteFileA(tmp);
@@ -107,7 +113,7 @@ static void on_capture(const HwRegs *r, uint32_t pc) {
 static void request_save(int slot) { g_capture_slot = slot; rt_capture_req = 1; }
 
 static int read_state(int slot) {
-    char path[MAX_PATH + 64]; slot_path(slot, path, sizeof path);
+    char path[PATH_CAP + 64]; slot_path(slot, path, sizeof path);
     FILE *f = fopen(path, "rb");
     if (!f) return 0;
     fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
@@ -116,7 +122,7 @@ static int read_state(int slot) {
     fclose(f);
     StateHeader *h = (StateHeader *)b;
     if (!ok || memcmp(h->magic, "MPOPNST1", 8) || memcmp(h->rom_sha1, GEN_ROM_SHA1, 40) ||
-        sizeof(StateHeader) + h->hw_size > (size_t)n) { free(b); return 0; }
+        h->hw_size > (size_t)n - sizeof *h || !hw_check_state(b + sizeof *h, (int)h->hw_size)) { free(b); return 0; }
     free(g_load_buf); g_load_buf = b; g_load_slot = slot; g_load_size = (int)n;
     return 1;
 }
@@ -149,7 +155,7 @@ static int save_frame_png(const char *path) {
 }
 
 static void screenshot(void) {
-    char dir[MAX_PATH + 32], path[MAX_PATH + 96];
+    char dir[PATH_CAP + 32], path[PATH_CAP + 96];
     snprintf(dir, sizeof dir, "%s\\screenshots", g_dir); _mkdir(dir);
     time_t t = time(NULL); struct tm tm; localtime_s(&tm, &t);
     snprintf(path, sizeof path, "%s\\MagicalPopn_%04d-%02d-%02d_%02d-%02d-%02d.png", dir,
@@ -157,7 +163,7 @@ static void screenshot(void) {
     for (int i = 2; GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES && i < 100; i++)   /* same second */
         snprintf(path, sizeof path, "%s\\MagicalPopn_%04d-%02d-%02d_%02d-%02d-%02d_%d.png", dir,
                  tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec, i);
-    if (save_frame_png(path) == 0) plat_toast(tr(T_TOAST_SCREENSHOT));
+    plat_toast(tr(save_frame_png(path) == 0 ? T_TOAST_SCREENSHOT : T_SCREENSHOT_FAILED));
 }
 
 /* ---- test bot for --headless --bot SEED (same idea as the build-time profiler) ---- */
@@ -188,7 +194,7 @@ static uint16_t bot_input(uint32_t f) {
  * (up to the top, left to the edge, then right/left lanes going down), by setting her position
  * every frame, and measures the wide picture on the way. Prints one SWEEP line at the end. */
 static struct {
-    int on, phase, dir, px, py, stable, moved, inphase, desc, lanes, last_cx, last_cy, done, stage, area, hp, rescues, mode;
+    int on, phase, dir, px, py, stable, inphase, desc, lanes, last_cx, last_cy, done, stage, area, hp, rescues, mode;
     int cxmin, cxmax, cymin, cymax, pbl, pbr, pcx, valid;
     int bk[3], ck[3]; unsigned flashes, cflashes, barjumps, first_flash, first_jump, first_cflash;
     double seam[2], ref[2]; unsigned seamn[2];
@@ -221,10 +227,10 @@ static void sweep_frame(uint8_t *w, uint32_t f) {
     int cx = sw_w16(w, 0x62), cy = sw_w16(w, 0x64);
     if (cx < g_sw.cxmin) g_sw.cxmin = cx; if (cx > g_sw.cxmax) g_sw.cxmax = cx;
     if (cy < g_sw.cymin) g_sw.cymin = cy; if (cy > g_sw.cymax) g_sw.cymax = cy;
-    int horiz = g_sw.phase == 1 || g_sw.phase == 2 || g_sw.phase == 4;
+    int horiz = g_sw.phase == 1 || g_sw.phase == 2;
     int camc = horiz ? cx != g_sw.last_cx : cy != g_sw.last_cy;
     g_sw.inphase++;
-    if (camc) { g_sw.moved = 1; g_sw.stable = 0; } else g_sw.stable++;
+    if (camc) g_sw.stable = 0; else g_sw.stable++;
     /* She walks the room with the game's own gravity and floors: first to its left end, then
      * all the way to its right end, jumping now and then. Only her X is set (so walls don't stop
      * her); a fall into a pit puts her back at the height she last stood at; health stays full.
@@ -248,7 +254,7 @@ static void sweep_frame(uint8_t *w, uint32_t f) {
     { static int dbg = -1; if (dbg < 0) dbg = getenv("POPN_SWEEP") && atoi(getenv("POPN_SWEEP")) == 2;
       if (dbg && f % 20 == 0) fprintf(stderr, "sw f %u ph %d px %d py %d cx %d cy %d sx %d sy %d st %d\n", f, g_sw.phase, g_sw.px, g_sw.py, cx, cy, sx, sy, g_sw.stable); }
     static int last_phase = -1;
-    if (g_sw.phase != last_phase) { last_phase = g_sw.phase; g_sw.inphase = 0; g_sw.moved = 0; g_sw.stable = 0; }
+    if (g_sw.phase != last_phase) { last_phase = g_sw.phase; g_sw.inphase = 0; g_sw.stable = 0; }
     g_sw.last_cx = cx; g_sw.last_cy = cy;
     {   /* the camera leads in the direction she faces, which follows the d-pad */
         int d = g_sw.phase == 1 ? -1 : g_sw.phase == 2 ? 1 : 0;
@@ -379,8 +385,8 @@ static void sweep_print(void) {
            g_sw.tn ? g_sw.tsum / g_sw.tn : 0.0, g_sw.tmax, g_sw.tslow, g_sw.tr_cmp, g_sw.tr_bad, g_sw.tr_frames, g_sw.tr_first, g_sw.tr_ctrl, g_sw.mode);
 }
 
-static uint32_t g_state_test = 0;
-static const char *g_load_state_arg;   /* --load-state FILE: start from this state */   /* --state-test FRAME: save at FRAME, load at FRAME+180 */
+static uint32_t g_state_test = 0;      /* --state-test FRAME: save at FRAME, load at FRAME+180 */
+static const char *g_load_state_arg;   /* --load-state FILE: start from this state */
 
 static void on_vblank_headless(void) {
     g_frames_run++;
@@ -405,7 +411,7 @@ static void on_vblank_headless(void) {
     {   /* POPN_TOUR="stage,area,frame": jump there at that frame (the game's own debug warp) and,
          * from then on, stay invincible and log per-frame health of that area to stdout at the end */
         static int init, stage, area, chapter, at = -1; static uint32_t pc_hist_pc[32], pc_hist_n[32]; static int pc_n;
-        static unsigned frames, fail, blacksides; static uint32_t lag_pc;
+        static unsigned frames, fail, blacksides;
         static uint8_t px[HW_WIDE_MAX_W * 224 * 4];
         static unsigned rooms[16][16];
         if (!init) { init = 1; const char *e = getenv("POPN_TOUR"); if (e && sscanf(e, "%d,%d,%d,%d", &stage, &area, &at, &chapter) != 4) at = -1; }
@@ -449,7 +455,6 @@ static void on_vblank_headless(void) {
             if (g_frames_run + 1 >= g_max_frames) {
                 uint32_t top = 0; unsigned tn = 0, all = 0;
                 for (int i = 0; i < pc_n; i++) { all += pc_hist_n[i]; if (pc_hist_n[i] > tn) { tn = pc_hist_n[i]; top = pc_hist_pc[i]; } }
-                (void)lag_pc;
                 printf("TOUR %d %d frames %u ws_fail %u black_sides %u spin_pc %06X lag %u rooms", stage, area, frames, fail, blacksides, top, all - tn);
                 for (int s = 0; s < 16; s++) for (int a = 0; a < 16; a++) if (rooms[s][a]) printf(" %d-%d:%u", s, a, rooms[s][a]);
                 printf("\n");
@@ -589,14 +594,15 @@ static void on_vblank_headless(void) {
         }
     }
     {   /* debug: POPN_SAVE_AT="FRAME,FILE" saves a state to FILE at that frame (works with --load-state) */
-        static int at = -2; static char file[MAX_PATH];
+        static int at = -2; static char file[PATH_CAP];
         if (at == -2) { const char *e = getenv("POPN_SAVE_AT"); at = -1; if (e && sscanf(e, "%d,%259[^\n]", &at, file) != 2) at = -1; }
         if (at >= 0 && (int)g_frames_run == at) { snprintf(g_test_state, sizeof g_test_state, "%s", file); request_save(-1); }
     }
     if (g_state_test && g_frames_run == g_state_test) request_save(-1);
     if (g_state_test && g_frames_run == g_state_test + 180) {
         printf("state-test: loading state saved at frame %u\n", g_state_test);
-        request_load(-1);
+        if (!read_state(-1)) rt_halt("the saved state could not be read back");
+        longjmp(rt.exit_jmp, EXIT_LOAD);
     }
     if (g_frames_run >= g_max_frames) {
         snprintf(rt.halt_reason, sizeof rt.halt_reason, "reached frame limit");
@@ -650,8 +656,9 @@ static int smoothing_update(void) {
 static void apply_extra_time(void) { hw_set_extra_time(g_set.no_slowdown ? EXTRA_TIME_LINES : 0, EXTRA_TIME_BUDGET_MS); }
 
 static void quit_game(void) {
+    if (g_quit_after_capture) return;                    /* already saving: on_vblank_window quits if that takes too long */
     settings_save(g_ini);
-    if (g_set.resume && !g_quit_after_capture) {         /* remember where we are, then quit */
+    if (g_set.resume) {                                  /* remember where we are, then quit */
         g_quit_after_capture = 1; g_quit_wait = 0;
         request_save(0);
         return;
@@ -663,11 +670,22 @@ static void quit_game(void) {
 static void handle_action(int a) {
     switch (a) {
     case MA_QUIT: quit_game(); break;
-    case MA_RESET: settings_save(g_ini); longjmp(rt.exit_jmp, EXIT_RESET);
+    case MA_RESET: longjmp(rt.exit_jmp, EXIT_RESET);
     case MA_SCREENSHOT: screenshot(); break;
     case MA_SAVE: request_save(g_set.slot); break;
     case MA_LOAD: request_load(g_set.slot); break;
     }
+}
+
+/* the menu's changes take effect: when it closes, and before it loads a state or resets (which
+ * leave run_menu by longjmp) */
+static void apply_settings(void) {
+    settings_save(g_ini);
+    plat_clear_keys();
+    hw_set_widescreen(settings_ws_extra(), 1); hw_set_sprite_limit(g_set.sprite_limit);
+    apply_extra_time();
+    choose_pacing();
+    g_next_t = plat_now_ms(); g_exit_t = 0;
 }
 
 static void run_menu(void) {
@@ -679,18 +697,17 @@ static void run_menu(void) {
         if (f & PF_MENU) menu_close();
         if (f & PF_SCREENSHOT) { menu_close(); screenshot(); }
         int vk;
-        while (menu_is_open() && plat_pop_key(&vk)) handle_action(menu_handle_key(vk));
+        while (menu_is_open() && plat_pop_key(&vk)) {
+            int a = menu_handle_key(vk);
+            if (a == MA_LOAD || a == MA_RESET) apply_settings();
+            handle_action(a);
+        }
         if (!menu_is_open() || g_quit_after_capture) { menu_close(); break; }
         menu_tick();
         plat_redraw();
-        if (!g_set.vsync || plat_display_thread_running()) Sleep(5);   /* nothing else waits here */
+        if (!g_set.vsync || plat_display_thread_running() || plat_minimized()) Sleep(5);   /* nothing else waits here */
     }
-    settings_save(g_ini);
-    plat_clear_keys();
-    hw_set_widescreen(settings_ws_extra(), 1); hw_set_sprite_limit(g_set.sprite_limit);
-    apply_extra_time();
-    choose_pacing();
-    g_next_t = plat_now_ms(); g_exit_t = 0;
+    apply_settings();
 }
 
 static void run_pause(void) {
@@ -744,9 +761,9 @@ static void on_vblank_window(void) {
     /* autosave your place every 10 s, so "continue" survives crashes and forced closes too */
     if (g_set.resume && g_frames_run % 600 == 0 && !rt_capture_req && !g_quit_after_capture) request_save(0);
     if (g_frames_run % 600 == 0 && getenv("POPN_AUDIO_LOG")) {     /* diagnostics */
-        static FILE *lf; if (!lf) { char pth[MAX_PATH + 32]; snprintf(pth, sizeof pth, "%s\\audio_log.txt", g_dir); lf = fopen(pth, "w"); }
+        static FILE *lf; if (!lf) { char pth[PATH_CAP + 32]; snprintf(pth, sizeof pth, "%s\\audio_log.txt", g_dir); lf = fopen(pth, "w"); }
         long u, mn, mx, cb; audio_stats(&u, &mn, &mx, &cb);
-        if (lf) { fprintf(lf, "frame %u underruns %ld fill %ld..%ld callbacks %ld lock %d hz %.2f emu %.2fms ip %d %.2fms shown %.1f fps\n", g_frames_run, u, mn, mx, cb, g_lock_k, g_hz, emu_estimate(), g_ip_state, g_ip_cost, plat_shown_fps()); fflush(lf); }
+        if (lf) { fprintf(lf, "frame %u underruns %ld fill %ld..%ld callbacks %ld lock %d hz %.2f emu %.2fms ip %d shown %.1f fps\n", g_frames_run, u, mn, mx, cb, g_lock_k, g_hz, emu_estimate(), g_ip_state, plat_shown_fps()); fflush(lf); }
     }
 
     int ff = plat_fast_forward();
@@ -876,7 +893,6 @@ static void boot_cpu(void) {
 
 int main(int argc, char **argv) {
     const char *rom_override = NULL, *wav_path = NULL;
-    { extern Cpu *rt_dbg_cpu; rt_dbg_cpu = &g_cpu; }
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--headless") && i + 1 < argc) { g_headless = 1; g_max_frames = (uint32_t)atoi(argv[++i]); }
         else if (!strcmp(argv[i], "--shots") && i + 1 < argc) g_shot_dir = argv[++i];
@@ -943,10 +959,12 @@ int main(int argc, char **argv) {
 #ifdef POPN_PROF
     if (getenv("POPN_PROF")) prof_start();
 #endif
-    int rc = g_load_buf ? EXIT_LOAD : 0, started = 0;
+    int rc = g_load_buf ? EXIT_LOAD : 0;
+    volatile int started = 0;                       /* volatile: read again after longjmp */
     for (;;) {
         rt.cpu = &g_cpu; rt.in_irq = 0; rt.interp_depth = 0;
         rt_capture_req = 0; g_quit_after_capture = 0;
+        g_exit_t = 0;                               /* the time spent loading isn't a slow frame */
         uint32_t pc = 0;
         if (rc == EXIT_LOAD) {
             pc = apply_loaded_state();

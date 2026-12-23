@@ -5,7 +5,6 @@ import subprocess
 
 VSWHERE = pathlib.Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / \
     "Microsoft Visual Studio" / "Installer" / "vswhere.exe"
-DOWNLOAD_URL = "https://visualstudio.microsoft.com/visual-cpp-build-tools/"
 _env_cache = None
 
 
